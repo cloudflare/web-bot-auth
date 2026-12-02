@@ -9,12 +9,14 @@ import type {
   ResponseDescriptor,
   Signer,
 } from "http-message-sig";
+import type { WebBotJsonWebKey } from "../dist/index.mjs";
 
 const { sign } = await import("../dist/index.mjs");
 
 const { signerFromJWK } = await import("../dist/crypto.mjs");
 
-const { component, createSignature } = await import("http-message-sig");
+const { appendSignature, component, createSignature } =
+  await import("http-message-sig");
 
 const crypto = await import("crypto");
 const fs = await import("fs");
@@ -31,7 +33,7 @@ const DRAND_ROUND = 29865500;
 const DRAND_RANDOMNESS =
   "4901231f69a4e411e699f96485790415e83c56d1a8ef81acdf1bbdd75f6a2332";
 
-function nonceFor(jwk: JsonWebKey, label: string): string {
+function nonceFor(jwk: WebBotJsonWebKey, label: string): string {
   return crypto
     .createHash("sha512")
     .update(`${DRAND_ROUND}:${DRAND_RANDOMNESS}:${jwk.kty}:${label}`)
@@ -39,7 +41,7 @@ function nonceFor(jwk: JsonWebKey, label: string): string {
 }
 
 interface TestVector {
-  key: JsonWebKey;
+  key: WebBotJsonWebKey;
   target_url: string;
   created_ms: number;
   expires_ms: number;
@@ -49,6 +51,24 @@ interface TestVector {
   signature_input: string;
   signature_agent?: string;
   signature_agent_key?: string;
+}
+
+interface DualSignatureMember {
+  key: WebBotJsonWebKey;
+  label: string;
+  nonce: string;
+  signature_agent_key?: string;
+}
+
+interface DualSignatureVector {
+  name: string;
+  target_url: string;
+  created_ms: number;
+  expires_ms: number;
+  signatures: DualSignatureMember[];
+  signature: string;
+  signature_input: string;
+  signature_agent?: string;
 }
 
 interface SignatureAgentVector {
@@ -75,15 +95,26 @@ interface SignatureAgentCardVector {
   error?: string;
 }
 
+type DirectoryPublicKey =
+  | {
+      kty: "OKP";
+      crv: "Ed25519";
+      kid: string;
+      x: string;
+      use: "sig";
+    }
+  | {
+      kty: "AKP";
+      alg: "ML-DSA-44";
+      kid: string;
+      pub: string;
+      use: "sig";
+    };
+
 interface DirectoryResponseVector {
   name: string;
-  public_key: {
-    kty: "OKP";
-    crv: "Ed25519";
-    kid: string;
-    x: string;
-    use: "sig";
-  };
+  public_key?: DirectoryPublicKey;
+  public_keys?: DirectoryPublicKey[];
   request: {
     method: "GET";
     target_url: string;
@@ -94,10 +125,13 @@ interface DirectoryResponseVector {
     headers: Record<string, string>;
     body: string;
   };
-  signature_base: string;
+  signature_base?: string;
+  signature_bases?: Record<string, string>;
 }
 
-async function generateTestVectors(jwk: JsonWebKey): Promise<TestVector[]> {
+async function generateTestVectors(
+  jwk: WebBotJsonWebKey
+): Promise<TestVector[]> {
   const now = new Date("2025-01-01T00:00:00Z");
   const created = now;
   // Use a far-future expiry so test vectors never expire during conformance testing.
@@ -158,22 +192,108 @@ async function generateTestVectors(jwk: JsonWebKey): Promise<TestVector[]> {
   ];
 }
 
-async function generateDirectoryResponseVector(
-  jwk: JsonWebKey
-): Promise<DirectoryResponseVector> {
-  if (jwk.kty !== "OKP" || jwk.crv !== "Ed25519" || !jwk.x) {
-    throw new Error("directory response vector requires an Ed25519 JWK");
-  }
+async function generateDualSignatureVectors(
+  ed25519Jwk: WebBotJsonWebKey,
+  mldsa44Jwk: WebBotJsonWebKey
+): Promise<DualSignatureVector[]> {
+  const created = new Date("2025-01-01T00:00:00Z");
+  const expires = new Date(created.getTime() + 3_153_600_000_000);
+  const [edSigner, pqSigner] = await Promise.all([
+    signerFromJWK(ed25519Jwk),
+    signerFromJWK(mldsa44Jwk),
+  ]);
 
-  const signer = await signerFromJWK(jwk);
-  const publicKey: DirectoryResponseVector["public_key"] = {
-    kty: "OKP",
-    crv: "Ed25519",
-    kid: signer.keyid,
-    x: jwk.x,
-    use: "sig",
+  const build = async (
+    name: string,
+    noncePrefix: string,
+    signatureAgent?: string
+  ): Promise<DualSignatureVector> => {
+    const req = new Request(
+      ORIGIN_URL,
+      signatureAgent ? { headers: { "Signature-Agent": signatureAgent } } : {}
+    );
+    const edNonce = nonceFor(ed25519Jwk, `${noncePrefix}-sig1`);
+    const pqNonce = nonceFor(mldsa44Jwk, `${noncePrefix}-sig2`);
+    const headers = appendSignature(
+      appendSignature(
+        req.headers,
+        await sign(req, {
+          signer: edSigner,
+          created,
+          expires,
+          nonce: edNonce,
+          label: "sig1",
+          ...(signatureAgent ? { signatureAgentKey: "sig1" } : {}),
+        })
+      ),
+      await sign(req, {
+        signer: pqSigner,
+        created,
+        expires,
+        nonce: pqNonce,
+        label: "sig2",
+        ...(signatureAgent ? { signatureAgentKey: "sig2" } : {}),
+      })
+    );
+    return {
+      name,
+      target_url: ORIGIN_URL,
+      created_ms: created.getTime(),
+      expires_ms: expires.getTime(),
+      signatures: [
+        {
+          key: ed25519Jwk,
+          label: "sig1",
+          nonce: edNonce,
+          ...(signatureAgent ? { signature_agent_key: "sig1" } : {}),
+        },
+        {
+          key: mldsa44Jwk,
+          label: "sig2",
+          nonce: pqNonce,
+          ...(signatureAgent ? { signature_agent_key: "sig2" } : {}),
+        },
+      ],
+      signature: headers.get("signature") ?? "",
+      signature_input: headers.get("signature-input") ?? "",
+      ...(signatureAgent ? { signature_agent: signatureAgent } : {}),
+    };
   };
-  const body = JSON.stringify({ keys: [publicKey] });
+
+  return [
+    await build("ed25519-ml-dsa-44", "dual"),
+    await build(
+      "ed25519-ml-dsa-44-signature-agent",
+      "dual-agent",
+      `sig1="${SIGNATURE_AGENT_HEADER}", sig2="${SIGNATURE_AGENT_HEADER}"`
+    ),
+  ];
+}
+
+function toDirectoryPublicKey(
+  jwk: WebBotJsonWebKey,
+  kid: string
+): DirectoryPublicKey {
+  if (jwk.kty === "OKP" && jwk.crv === "Ed25519" && jwk.x) {
+    return { kty: "OKP", crv: "Ed25519", kid, x: jwk.x, use: "sig" };
+  }
+  if (jwk.kty === "AKP" && jwk.alg === "ML-DSA-44" && jwk.pub) {
+    return { kty: "AKP", alg: "ML-DSA-44", kid, pub: jwk.pub, use: "sig" };
+  }
+  throw new Error(
+    "directory response vector requires Ed25519 or ML-DSA-44 JWKs"
+  );
+}
+
+async function generateDirectoryResponseVector(
+  name: string,
+  jwks: readonly WebBotJsonWebKey[]
+): Promise<DirectoryResponseVector> {
+  const signers = await Promise.all(jwks.map((jwk) => signerFromJWK(jwk)));
+  const publicKeys = jwks.map((jwk, i) =>
+    toDirectoryPublicKey(jwk, signers[i].keyid)
+  );
+  const body = JSON.stringify({ keys: publicKeys });
   const contentDigest = `sha-256=:${crypto.createHash("sha256").update(body).digest("base64")}:`;
   const request = {
     kind: "request",
@@ -199,49 +319,68 @@ async function generateDirectoryResponseVector(
     ],
     request,
   } satisfies ResponseDescriptor;
-  let signatureBase: string | undefined;
-  const capturingSigner: Signer = {
-    algorithm: signer.algorithm,
-    async sign(data) {
-      signatureBase = new TextDecoder().decode(data);
-      return signer.sign(data);
-    },
-  };
-  const signatureHeaders = await createSignature(response, {
-    label: "binding0",
-    signer: capturingSigner,
-    components: [component("@authority", { req: true }), "content-digest"],
-    parameters: {
-      created: 1735689600,
-      keyid: signer.keyid,
-      alg: signer.algorithm,
-      expires: 4889289600,
-      tag: "http-message-signatures-directory",
-    },
-  });
-  if (signatureBase === undefined) {
-    throw new Error("directory response was not signed");
+
+  let headers = new Headers();
+  const signatureBases: Record<string, string> = {};
+  for (const [index, signer] of signers.entries()) {
+    const label = `binding${index}`;
+    let signatureBase: string | undefined;
+    const capturingSigner: Signer = {
+      algorithm: signer.algorithm,
+      async sign(data) {
+        signatureBase = new TextDecoder().decode(data);
+        return signer.sign(data);
+      },
+    };
+    const signed = await createSignature(response, {
+      label,
+      signer: capturingSigner,
+      components: [component("@authority", { req: true }), "content-digest"],
+      parameters: {
+        created: 1735689600,
+        keyid: signer.keyid,
+        alg: signer.algorithm,
+        expires: 4889289600,
+        tag: "http-message-signatures-directory",
+      },
+    });
+    if (signatureBase === undefined) {
+      throw new Error("directory response was not signed");
+    }
+    signatureBases[label] = signatureBase;
+    headers = appendSignature(headers, signed);
   }
 
-  return {
-    name: "ed25519",
-    public_key: publicKey,
+  const baseResult = {
+    name,
     request: {
-      method: "GET",
+      method: "GET" as const,
       target_url: request.targetUri,
       headers: { accept: request.fields[0].value },
     },
     response: {
-      status: 200,
+      status: 200 as const,
       headers: {
         "content-type": response.fields[0].value,
         "content-digest": response.fields[1].value,
-        Signature: signatureHeaders.signature,
-        "Signature-Input": signatureHeaders.signatureInput,
+        Signature: headers.get("signature") ?? "",
+        "Signature-Input": headers.get("signature-input") ?? "",
       },
       body,
     },
-    signature_base: signatureBase,
+  };
+
+  if (publicKeys.length === 1) {
+    return {
+      ...baseResult,
+      public_key: publicKeys[0],
+      signature_base: signatureBases.binding0,
+    };
+  }
+  return {
+    ...baseResult,
+    public_keys: publicKeys,
+    signature_bases: signatureBases,
   };
 }
 
@@ -383,13 +522,29 @@ const jwks = {
       "utf8"
     )
   ),
+  mldsa44: JSON.parse(
+    await fs.promises.readFile(
+      "../../examples/rfc9421-keys/mldsa44.json",
+      "utf8"
+    )
+  ),
 };
 const vectors = [
   ...(await generateTestVectors(jwks.rsapss)),
   ...(await generateTestVectors(jwks.ed25519)),
+  ...(await generateTestVectors(jwks.mldsa44)),
 ];
+const dualSignatureVectors = await generateDualSignatureVectors(
+  jwks.ed25519,
+  jwks.mldsa44
+);
 const directoryResponseVectors = [
-  await generateDirectoryResponseVector(jwks.ed25519),
+  await generateDirectoryResponseVector("ed25519", [jwks.ed25519]),
+  await generateDirectoryResponseVector("ml-dsa-44", [jwks.mldsa44]),
+  await generateDirectoryResponseVector("ed25519-ml-dsa-44", [
+    jwks.ed25519,
+    jwks.mldsa44,
+  ]),
 ];
 
 for (const vector of vectors) {
@@ -432,6 +587,7 @@ const writeVectors = (fileName: string, value: unknown) => {
 };
 
 writeVectors("web_bot_auth_architecture_v2.json", vectors);
+writeVectors("web_bot_auth_dual_signature_v1.json", dualSignatureVectors);
 writeVectors(
   "web_bot_auth_directory_response_v1.json",
   directoryResponseVectors
