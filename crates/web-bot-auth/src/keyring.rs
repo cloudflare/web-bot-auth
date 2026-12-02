@@ -36,10 +36,12 @@ pub type PublicKey = Vec<u8>;
 
 /// Subset of [HTTP signature algorithm](https://www.iana.org/assignments/http-message-signature/http-message-signature.xhtml)
 /// implemented in this module. In the future, we may support more.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Algorithm {
     /// [The `ed25519` algorithm](https://www.rfc-editor.org/rfc/rfc9421#name-eddsa-using-curve-edwards25)
     Ed25519,
+    /// [The `ml-dsa-44` algorithm](https://www.iana.org/assignments/http-message-signature/http-message-signature.xhtml) (FIPS 204)
+    MlDsa44,
     /// [The `rsa-pss-sha512` algorithm](https://www.rfc-editor.org/rfc/rfc9421.html#name-rsassa-pss-using-sha-512)
     RsaPssSha512,
     /// [The `rsa-v1_5-sha256` algorithm](https://www.rfc-editor.org/rfc/rfc9421.html#name-rsassa-pkcs1-v1_5-using-sha)
@@ -52,10 +54,26 @@ pub enum Algorithm {
     EcdsaP384Sha384,
 }
 
+impl Algorithm {
+    pub(crate) fn from_alg(value: &str) -> Option<Self> {
+        match value {
+            "ed25519" => Some(Algorithm::Ed25519),
+            "ml-dsa-44" => Some(Algorithm::MlDsa44),
+            "rsa-pss-sha512" => Some(Algorithm::RsaPssSha512),
+            "rsa-v1_5-sha256" => Some(Algorithm::RsaV1_5Sha256),
+            "hmac-sha256" => Some(Algorithm::HmacSha256),
+            "ecdsa-p256-sha256" => Some(Algorithm::EcdsaP256Sha256),
+            "ecdsa-p384-sha384" => Some(Algorithm::EcdsaP384Sha384),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for Algorithm {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             Algorithm::Ed25519 => write!(f, "ed25519"),
+            Algorithm::MlDsa44 => write!(f, "ml-dsa-44"),
             Algorithm::RsaPssSha512 => write!(f, "rsa-pss-sha512"),
             Algorithm::RsaV1_5Sha256 => write!(f, "rsa-v1_5-sha256"),
             Algorithm::HmacSha256 => write!(f, "hmac-sha256"),
@@ -70,6 +88,14 @@ impl std::fmt::Display for Algorithm {
 #[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kty")]
 pub enum Thumbprintable {
+    /// An Algorithm Key Pair (RFC 9964), supporting ML-DSA keys
+    AKP {
+        /// Corresponding JWK algorithm (e.g. `ML-DSA-44`)
+        alg: String,
+        /// Base64url-encoded public key (`pub`)
+        #[serde(rename = "pub")]
+        pub_key: String,
+    },
     /// An elliptic curve key
     EC {
         /// Corresponding crv
@@ -112,6 +138,9 @@ impl Thumbprintable {
     /// Calculate the base64-encoded URL safe JWK thumbprint associated with the key
     pub fn b64_thumbprint(&self) -> String {
         general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(match self {
+            Thumbprintable::AKP { alg, pub_key } => {
+                format!("{{\"alg\":\"{alg}\",\"kty\":\"AKP\",\"pub\":\"{pub_key}\"}}")
+            }
             Thumbprintable::EC { crv, x, y } => {
                 format!("{{\"crv\":\"{crv}\",\"kty\":\"EC\",\"x\":\"{x}\",\"y\":\"{y}\"}}")
             }
@@ -134,32 +163,32 @@ impl Thumbprintable {
     /// into an ed25519 public key.
     pub fn public_key(&self) -> Result<Vec<u8>, KeyringError> {
         match self {
-            Thumbprintable::OKP { crv, x } => match crv.as_str() {
-                "Ed25519" => {
-                    let decoded = general_purpose::URL_SAFE_NO_PAD
-                        .decode(x)
-                        .map_err(KeyringError::ParsingError)?;
-                    VerifyingKey::try_from(decoded.as_slice())
-                        .map(|key| key.to_bytes().to_vec())
-                        .map_err(KeyringError::ConversionError)
-                }
-                _ => Err(KeyringError::UnsupportedAlgorithm),
-            },
+            Thumbprintable::OKP { crv, x } if crv == "Ed25519" => {
+                let decoded = general_purpose::URL_SAFE_NO_PAD
+                    .decode(x)
+                    .map_err(KeyringError::ParsingError)?;
+                VerifyingKey::try_from(decoded.as_slice())
+                    .map(|key| key.to_bytes().to_vec())
+                    .map_err(KeyringError::ConversionError)
+            }
+            Thumbprintable::AKP { alg, pub_key } if alg == "ML-DSA-44" => {
+                use ml_dsa::{KeyInit, MlDsa44};
+                let decoded = general_purpose::URL_SAFE_NO_PAD
+                    .decode(pub_key)
+                    .map_err(KeyringError::ParsingError)?;
+                ml_dsa::VerifyingKey::<MlDsa44>::new_from_slice(&decoded)
+                    .map(|_| decoded)
+                    .map_err(|_| KeyringError::ConversionError(ed25519::Error::new()))
+            }
             _ => Err(KeyringError::UnsupportedAlgorithm),
         }
     }
 
-    /// Attempt to extract algorithm.
-    ///
-    /// # Errors
-    ///
-    /// Today we only support extracting the algorithm of an ed25519 key.
+    /// Extract the HTTP Message Signature algorithm for this JWK.
     pub fn algorithm(&self) -> Result<Algorithm, KeyringError> {
         match self {
-            Thumbprintable::OKP { crv, .. } => match crv.as_str() {
-                "Ed25519" => Ok(Algorithm::Ed25519),
-                _ => Err(KeyringError::UnsupportedAlgorithm),
-            },
+            Thumbprintable::OKP { crv, .. } if crv == "Ed25519" => Ok(Algorithm::Ed25519),
+            Thumbprintable::AKP { alg, .. } if alg == "ML-DSA-44" => Ok(Algorithm::MlDsa44),
             _ => Err(KeyringError::UnsupportedAlgorithm),
         }
     }
@@ -184,10 +213,10 @@ struct KeyEntry {
 /// does not pay for key reconstruction on every request.
 #[derive(Debug, Clone)]
 pub(crate) enum PreparedKey {
-    /// `Some` when the raw bytes yielded a valid `VerifyingKey` at import time.
-    /// `None` preserves the historical behavior of deferring the
-    /// `InvalidKeyLength` error to verification.
+    /// Prepared Ed25519 verifying key, or `None` when raw bytes failed validation.
     Ed25519(Option<VerifyingKey>),
+    /// Prepared ML-DSA-44 verifying key, or `None` when raw bytes failed validation.
+    MlDsa44(Option<ml_dsa::VerifyingKey<ml_dsa::MlDsa44>>),
     /// No preparation is possible for algorithms we do not yet verify.
     Unsupported,
 }
@@ -197,6 +226,12 @@ impl From<(Algorithm, PublicKey)> for KeyEntry {
         let prepared = match &raw {
             (Algorithm::Ed25519, public_key) => {
                 PreparedKey::Ed25519(VerifyingKey::try_from(public_key.as_slice()).ok())
+            }
+            (Algorithm::MlDsa44, public_key) => {
+                use ml_dsa::{KeyInit, MlDsa44};
+                PreparedKey::MlDsa44(
+                    ml_dsa::VerifyingKey::<MlDsa44>::new_from_slice(public_key).ok(),
+                )
             }
             _ => PreparedKey::Unsupported,
         };
@@ -406,5 +441,23 @@ mod tests {
                 .is_ok()
         );
         assert!(keyring.get(&String::from("test-key-ed25519")).is_some());
+    }
+
+    #[test]
+    fn test_importing_mldsa44_key_from_jwks() {
+        let mldsa_jwk: Thumbprintable =
+            serde_json::from_str(include_str!("../../../examples/rfc9421-keys/mldsa44.json"))
+                .unwrap();
+        assert_eq!(
+            mldsa_jwk.b64_thumbprint(),
+            "XqS8KAWB0Sc42bmWeKxan98eQKcHS4DVOHGc_kr_68E"
+        );
+        let mut keyring = KeyRing::default();
+        keyring.try_import_jwk(&mldsa_jwk).unwrap();
+        let (alg, pk) = keyring
+            .get(&String::from("XqS8KAWB0Sc42bmWeKxan98eQKcHS4DVOHGc_kr_68E"))
+            .unwrap();
+        assert_eq!(*alg, Algorithm::MlDsa44);
+        assert_eq!(pk.len(), 1312);
     }
 }

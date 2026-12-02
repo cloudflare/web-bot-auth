@@ -12,7 +12,7 @@ This is an opinionated validator:
 1. URLs must use HTTPS without credentials or a fragment. Redirects are not followed.
 2. For an origin URL, it tries `/.well-known/http-message-signatures-directory` first, falling back to the original URL only on HTTP 404 or 410. The final response must be HTTP 200.
 3. Well-known directories must use `application/http-message-signatures-directory+json`. Each key must have a valid proof covering `"@authority";req` and `"content-digest"`, with a matching SHA-256 body digest, key ID, directory tag, and validity window. A JWK's `kid`, when present, must match its thumbprint.
-4. Ordinary JWK Set URLs are checked for key validity without possession proofs, with a warning. Only Ed25519 keys are supported. Responses are limited to 64,000 bytes and 100 keys.
+4. Ordinary JWK Set URLs are checked for key validity without possession proofs, with a warning. Only Ed25519 and ML-DSA-44 keys are supported. Responses are limited to 64,000 bytes and 100 keys.
 
 ## Tables of Content
 
