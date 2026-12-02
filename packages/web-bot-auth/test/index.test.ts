@@ -16,6 +16,7 @@ import { signerFromJWK, verifierFromJWK } from "../src/crypto";
 import mldsa44Jwk from "../../../examples/rfc9421-keys/mldsa44.json";
 import vectors1 from "./test_data/web_bot_auth_architecture_v1.json";
 import vectors2 from "./test_data/web_bot_auth_architecture_v2.json";
+import dualVectors from "./test_data/web_bot_auth_dual_signature_v1.json";
 
 const vectors = [...vectors1, ...vectors2];
 
@@ -84,7 +85,9 @@ describe.each(vectors)("architecture vector: $label/$key.kty", (vector) => {
     });
     expect(fields.signatureInput).toBe(vector.signature_input);
 
-    const verifier = await verifierFromJWK({ ...vector.key, alg: undefined });
+    const verifier = await verifierFromJWK(
+      vector.key.kty === "AKP" ? vector.key : { ...vector.key, alg: undefined }
+    );
     const result = await verify(withSignature(request, fields), {
       now: new Date(vector.created_ms),
       resolver: () => verifier,
@@ -104,6 +107,43 @@ describe.each(vectors)("architecture vector: $label/$key.kty", (vector) => {
         resolver: () => verifier,
       })
     ).resolves.toMatchObject({ keyid: signer.keyid });
+  });
+});
+
+describe.each(dualVectors)("dual signature vector: $name", (vector) => {
+  it("verifies both signatures and defaults to ML-DSA-44", async () => {
+    const verifiers = new Map(
+      await Promise.all(
+        vector.signatures.map(async (entry) => {
+          const v = await verifierFromJWK(entry.key);
+          return [v.keyid, v] as const;
+        })
+      )
+    );
+    const headers = new Headers({
+      signature: vector.signature,
+      "signature-input": vector.signature_input,
+      ...("signature_agent" in vector && vector.signature_agent
+        ? { "signature-agent": vector.signature_agent }
+        : {}),
+    });
+    const request = new Request(vector.target_url, { headers });
+    const resolver = ({ keyid }: { readonly keyid: string }) => {
+      const v = verifiers.get(keyid);
+      if (v === undefined) throw new Error(`unknown key ${keyid}`);
+      return v;
+    };
+    const now = new Date(vector.created_ms);
+
+    await expect(verify(request, { now, resolver })).resolves.toMatchObject({
+      label: "sig2",
+      algorithm: "ml-dsa-44",
+    });
+    for (const entry of vector.signatures) {
+      await expect(
+        verify(request, { label: entry.label, now, resolver })
+      ).resolves.toMatchObject({ label: entry.label });
+    }
   });
 });
 

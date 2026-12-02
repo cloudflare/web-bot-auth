@@ -32,21 +32,32 @@ describe.each(vectors)("directory response vector: $name", (vector) => {
       })),
       request,
     } satisfies import("http-message-sig").ResponseDescriptor;
-    const verifier = await verifierFromJWK(vector.public_key);
-    await expect(
-      verifySignature(response, {
-        label: "binding0",
-        policy: {
-          algorithms: ["ed25519"],
-          requiredComponents: [
-            component("@authority", { req: true }),
-            "content-digest",
-          ],
-          requiredParameters: ["created", "expires", "keyid", "alg", "tag"],
-          now: 1_735_689_600,
-        },
-        resolveVerifier: () => verifier,
-      })
-    ).resolves.toMatchObject({ verifier, label: "binding0" });
+    const publicKeys =
+      "public_keys" in vector && vector.public_keys !== undefined
+        ? vector.public_keys
+        : vector.public_key !== undefined
+          ? [vector.public_key]
+          : [];
+    expect(publicKeys.length).toBeGreaterThan(0);
+
+    for (const [index, publicKey] of publicKeys.entries()) {
+      const label = `binding${index}`;
+      const verifier = await verifierFromJWK(publicKey);
+      await expect(
+        verifySignature(response, {
+          label,
+          policy: {
+            algorithms: ["ed25519", "ml-dsa-44"],
+            requiredComponents: [
+              component("@authority", { req: true }),
+              "content-digest",
+            ],
+            requiredParameters: ["created", "expires", "keyid", "alg", "tag"],
+            now: 1_735_689_600,
+          },
+          resolveVerifier: () => verifier,
+        })
+      ).resolves.toMatchObject({ verifier, label });
+    }
   });
 });
