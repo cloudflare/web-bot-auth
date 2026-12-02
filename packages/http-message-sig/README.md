@@ -17,7 +17,7 @@ Signatures for TypeScript.
 | Async signing and verification             | Yes                                                                                                |
 | Synchronous signing                        | Yes                                                                                                |
 | Explicit verification policy               | Required                                                                                           |
-| WebCrypto providers                        | Ed25519 and RSA-PSS with SHA-512                                                                   |
+| WebCrypto providers                        | Ed25519, ML-DSA-44, and RSA-PSS with SHA-512                                                       |
 
 ## Signing
 

@@ -1,6 +1,11 @@
 import { webcrypto } from "http-message-sig";
 import { jwkThumbprint as jwkToKeyID } from "jsonwebkey-thumbprint";
-import type { WebBotAlgorithm, WebBotSigner, WebBotVerifier } from "./index";
+import type {
+  WebBotAlgorithm,
+  WebBotJsonWebKey,
+  WebBotSigner,
+  WebBotVerifier,
+} from "./index";
 
 function base64Url(buffer: ArrayBuffer): string {
   return btoa(String.fromCharCode(...new Uint8Array(buffer)))
@@ -9,7 +14,7 @@ function base64Url(buffer: ArrayBuffer): string {
     .replace(/=+$/, "");
 }
 
-async function keyid(jwk: JsonWebKey): Promise<string> {
+async function keyid(jwk: WebBotJsonWebKey): Promise<string> {
   return jwkToKeyID(
     jwk,
     (value) => crypto.subtle.digest("SHA-256", value),
@@ -17,35 +22,55 @@ async function keyid(jwk: JsonWebKey): Promise<string> {
   );
 }
 
-function jwkAlgorithm(jwk: JsonWebKey): WebBotAlgorithm {
+function jwkAlgorithm(jwk: WebBotJsonWebKey): WebBotAlgorithm {
   if (jwk.kty === "OKP" && jwk.crv === "Ed25519") {
     if (jwk.alg !== undefined && jwk.alg !== "Ed25519" && jwk.alg !== "EdDSA") {
       throw new Error("Ed25519 JWK alg must be Ed25519 or EdDSA when present");
     }
     return "ed25519";
   }
+  if (jwk.kty === "AKP" && jwk.alg === "ML-DSA-44") {
+    if (typeof jwk.pub !== "string") {
+      throw new Error("ML-DSA-44 JWK requires pub");
+    }
+    return "ml-dsa-44";
+  }
   if (jwk.kty === "RSA" && (jwk.alg === undefined || jwk.alg === "PS512")) {
     return "rsa-pss-sha512";
   }
-  throw new Error("JWK must be Ed25519 or RSA-PSS/SHA-512");
+  throw new Error("JWK must be Ed25519, ML-DSA-44, or RSA-PSS/SHA-512");
 }
 
 function importAlgorithm(
   algorithm: WebBotAlgorithm
 ): AlgorithmIdentifier | RsaHashedImportParams {
-  return algorithm === "ed25519"
-    ? { name: "Ed25519" }
-    : { name: "RSA-PSS", hash: "SHA-512" };
-}
-
-function publicJwk(jwk: JsonWebKey, algorithm: WebBotAlgorithm): JsonWebKey {
-  if (algorithm === "ed25519") {
-    return { kty: "OKP", crv: "Ed25519", alg: "EdDSA", x: jwk.x };
+  switch (algorithm) {
+    case "ed25519":
+      return { name: "Ed25519" };
+    case "ml-dsa-44":
+      return { name: "ML-DSA-44" };
+    case "rsa-pss-sha512":
+      return { name: "RSA-PSS", hash: "SHA-512" };
   }
-  return { kty: "RSA", alg: "PS512", e: jwk.e, n: jwk.n };
 }
 
-export async function signerFromJWK(jwk: JsonWebKey): Promise<WebBotSigner> {
+function publicJwk(
+  jwk: WebBotJsonWebKey,
+  algorithm: WebBotAlgorithm
+): WebBotJsonWebKey {
+  switch (algorithm) {
+    case "ed25519":
+      return { kty: "OKP", crv: "Ed25519", alg: "EdDSA", x: jwk.x };
+    case "ml-dsa-44":
+      return { kty: "AKP", alg: "ML-DSA-44", pub: jwk.pub };
+    case "rsa-pss-sha512":
+      return { kty: "RSA", alg: "PS512", e: jwk.e, n: jwk.n };
+  }
+}
+
+export async function signerFromJWK(
+  jwk: WebBotJsonWebKey
+): Promise<WebBotSigner> {
   const algorithm = jwkAlgorithm(jwk);
   // Some Web Crypto runtimes only accept the legacy EdDSA label.
   const importJwk = jwk.alg === "Ed25519" ? { ...jwk, alg: undefined } : jwk;
@@ -70,7 +95,7 @@ export async function signerFromJWK(jwk: JsonWebKey): Promise<WebBotSigner> {
 }
 
 export async function verifierFromJWK(
-  jwk: JsonWebKey
+  jwk: WebBotJsonWebKey
 ): Promise<WebBotVerifier> {
   const algorithm = jwkAlgorithm(jwk);
   const key = await crypto.subtle.importKey(
