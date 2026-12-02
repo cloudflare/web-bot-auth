@@ -26,4 +26,25 @@ describe("Web Bot Auth", () => {
       options
     );
   });
+
+  test("ML-DSA-44", async ({ bench }) => {
+    await bench.compare(
+      bench("sign ML-DSA-44", operations.signMlDsa44),
+      bench("verify ML-DSA-44", operations.verifyMlDsa44),
+      bench("create ML-DSA-44 signer", operations.signerFromJWKMlDsa44),
+      bench("create ML-DSA-44 verifier", operations.verifierFromJWKMlDsa44),
+      options
+    );
+  });
+
+  test("Dual Ed25519 + ML-DSA-44", async ({ bench }) => {
+    await bench.compare(
+      bench("sign dual (Ed25519 + ML-DSA-44)", operations.signDual),
+      bench(
+        "verify both signatures (Ed25519 + ML-DSA-44)",
+        operations.verifyDual
+      ),
+      options
+    );
+  });
 });
