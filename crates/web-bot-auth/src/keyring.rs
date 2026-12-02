@@ -2,9 +2,14 @@
 use std::collections::HashMap;
 
 use base64::{Engine as _, engine::general_purpose};
-use ed25519_dalek::{VerifyingKey, ed25519};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+
+#[cfg(feature = "rust_crypto")]
+use crate::crypto::RustCrypto;
+use crate::crypto::{CryptoBackend, CryptoError};
+
+const ED25519_PUBLIC_KEY_LEN: usize = 32;
+const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1312;
 
 /// Errors that may be thrown by this module
 /// when importing a JWK key.
@@ -17,7 +22,7 @@ pub enum KeyringError {
     ParsingError(base64::DecodeError),
     /// The bytes found could not be cast to
     /// a valid public key
-    ConversionError(ed25519::Error),
+    ConversionError(CryptoError),
     /// The key already exists in our keyring
     KeyAlreadyExists,
 }
@@ -84,7 +89,9 @@ impl std::fmt::Display for Algorithm {
 }
 
 /// Represents a JSON Web Key containing the bare minimum that
-/// can be thumbprinted per [RFC 7638](https://www.rfc-editor.org/rfc/rfc7638.html)
+/// can be thumbprinted per [RFC 7638](https://www.rfc-editor.org/rfc/rfc7638.html),
+/// [RFC 8037](https://www.rfc-editor.org/rfc/rfc8037.html), and
+/// [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html).
 #[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kty")]
 pub enum Thumbprintable {
@@ -135,9 +142,8 @@ pub struct JSONWebKeySet {
 }
 
 impl Thumbprintable {
-    /// Calculate the base64-encoded URL safe JWK thumbprint associated with the key
-    pub fn b64_thumbprint(&self) -> String {
-        general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(match self {
+    fn thumbprint_preimage(&self) -> String {
+        match self {
             Thumbprintable::AKP { alg, pub_key } => {
                 format!("{{\"alg\":\"{alg}\",\"kty\":\"AKP\",\"pub\":\"{pub_key}\"}}")
             }
@@ -151,37 +157,37 @@ impl Thumbprintable {
                 format!("{{\"e\":\"{e}\",\"kty\":\"RSA\",\"n\":\"{n}\"}}")
             }
             Thumbprintable::OCT { k } => format!("{{\"k\":\"{k}\",\"kty\":\"oct\"}}"),
-        }))
+        }
     }
 
-    /// Attempt to cast into a public key.
-    ///
-    /// # Errors
-    ///
-    /// Today we only support importing ed25519 keys. Errors may
-    /// be thrown when decoding or converting the JSON web key
-    /// into an ed25519 public key.
+    /// Calculate the base64url JWK SHA-256 thumbprint with `backend`.
+    pub fn b64_thumbprint_with<B: CryptoBackend>(&self, backend: &B) -> String {
+        let digest = backend.sha256(self.thumbprint_preimage().as_bytes());
+        general_purpose::URL_SAFE_NO_PAD.encode(digest)
+    }
+
+    /// Calculate the base64url JWK SHA-256 thumbprint using `RustCrypto`.
+    #[cfg(feature = "rust_crypto")]
+    pub fn b64_thumbprint(&self) -> String {
+        self.b64_thumbprint_with(&RustCrypto)
+    }
+
+    /// Decode and validate the raw public key byte length for this JWK.
     pub fn public_key(&self) -> Result<Vec<u8>, KeyringError> {
-        match self {
-            Thumbprintable::OKP { crv, x } if crv == "Ed25519" => {
-                let decoded = general_purpose::URL_SAFE_NO_PAD
-                    .decode(x)
-                    .map_err(KeyringError::ParsingError)?;
-                VerifyingKey::try_from(decoded.as_slice())
-                    .map(|key| key.to_bytes().to_vec())
-                    .map_err(KeyringError::ConversionError)
-            }
+        let (encoded, expected_len) = match self {
+            Thumbprintable::OKP { crv, x } if crv == "Ed25519" => (x, ED25519_PUBLIC_KEY_LEN),
             Thumbprintable::AKP { alg, pub_key } if alg == "ML-DSA-44" => {
-                use ml_dsa::{KeyInit, MlDsa44};
-                let decoded = general_purpose::URL_SAFE_NO_PAD
-                    .decode(pub_key)
-                    .map_err(KeyringError::ParsingError)?;
-                ml_dsa::VerifyingKey::<MlDsa44>::new_from_slice(&decoded)
-                    .map(|_| decoded)
-                    .map_err(|_| KeyringError::ConversionError(ed25519::Error::new()))
+                (pub_key, ML_DSA_44_PUBLIC_KEY_LEN)
             }
-            _ => Err(KeyringError::UnsupportedAlgorithm),
+            _ => return Err(KeyringError::UnsupportedAlgorithm),
+        };
+        let decoded = general_purpose::URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(KeyringError::ParsingError)?;
+        if decoded.len() != expected_len {
+            return Err(KeyringError::ConversionError(CryptoError::InvalidKey));
         }
+        Ok(decoded)
     }
 
     /// Extract the HTTP Message Signature algorithm for this JWK.
@@ -194,60 +200,116 @@ impl Thumbprintable {
     }
 }
 
-/// A keyring that maps identifiers to public keys. Used in web-bot-auth to retrieve
-/// verifying keys for verificiation.
-#[derive(Default, Debug, Clone)]
-pub struct KeyRing {
-    ring: HashMap<String, KeyEntry>,
+/// Keyring mapping key identifiers to prepared public keys.
+#[cfg(feature = "rust_crypto")]
+pub struct KeyRing<B: CryptoBackend = RustCrypto> {
+    backend: B,
+    ring: HashMap<String, KeyEntry<B>>,
 }
 
-/// A keyring entry: the raw key material backing the public `get` API, plus
-/// verification state prepared once at insertion time.
-#[derive(Debug, Clone)]
-struct KeyEntry {
+/// Keyring mapping key identifiers to prepared public keys.
+#[cfg(not(feature = "rust_crypto"))]
+pub struct KeyRing<B: CryptoBackend> {
+    backend: B,
+    ring: HashMap<String, KeyEntry<B>>,
+}
+
+struct KeyEntry<B: CryptoBackend> {
     raw: (Algorithm, PublicKey),
-    prepared: PreparedKey,
+    prepared: Result<B::VerifyingKey, CryptoError>,
 }
 
-/// Verification state prepared when an entry is created, so that verification
-/// does not pay for key reconstruction on every request.
-#[derive(Debug, Clone)]
-pub(crate) enum PreparedKey {
-    /// Prepared Ed25519 verifying key, or `None` when raw bytes failed validation.
-    Ed25519(Option<VerifyingKey>),
-    /// Prepared ML-DSA-44 verifying key, or `None` when raw bytes failed validation.
-    MlDsa44(Option<ml_dsa::VerifyingKey<ml_dsa::MlDsa44>>),
-    /// No preparation is possible for algorithms we do not yet verify.
-    Unsupported,
-}
-
-impl From<(Algorithm, PublicKey)> for KeyEntry {
-    fn from(raw: (Algorithm, PublicKey)) -> KeyEntry {
-        let prepared = match &raw {
-            (Algorithm::Ed25519, public_key) => {
-                PreparedKey::Ed25519(VerifyingKey::try_from(public_key.as_slice()).ok())
-            }
-            (Algorithm::MlDsa44, public_key) => {
-                use ml_dsa::{KeyInit, MlDsa44};
-                PreparedKey::MlDsa44(
-                    ml_dsa::VerifyingKey::<MlDsa44>::new_from_slice(public_key).ok(),
-                )
-            }
-            _ => PreparedKey::Unsupported,
-        };
-        KeyEntry { raw, prepared }
-    }
-}
-
-impl FromIterator<(String, (Algorithm, PublicKey))> for KeyRing {
-    fn from_iter<T: IntoIterator<Item = (String, (Algorithm, PublicKey))>>(iter: T) -> KeyRing {
-        KeyRing {
-            ring: HashMap::from_iter(iter.into_iter().map(|(id, raw)| (id, raw.into()))),
+impl<B: CryptoBackend> Clone for KeyEntry<B>
+where
+    B::VerifyingKey: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            raw: self.raw.clone(),
+            prepared: self.prepared.clone(),
         }
     }
 }
 
-impl KeyRing {
+impl<B: CryptoBackend> core::fmt::Debug for KeyEntry<B>
+where
+    B::VerifyingKey: core::fmt::Debug,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KeyEntry")
+            .field("raw", &self.raw)
+            .field("prepared", &self.prepared)
+            .finish()
+    }
+}
+
+impl<B: CryptoBackend> Clone for KeyRing<B>
+where
+    B: Clone,
+    B::VerifyingKey: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            backend: self.backend.clone(),
+            ring: self.ring.clone(),
+        }
+    }
+}
+
+impl<B: CryptoBackend> core::fmt::Debug for KeyRing<B>
+where
+    B: core::fmt::Debug,
+    B::VerifyingKey: core::fmt::Debug,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KeyRing")
+            .field("backend", &self.backend)
+            .field("ring", &self.ring)
+            .finish()
+    }
+}
+
+#[cfg(feature = "rust_crypto")]
+impl Default for KeyRing<RustCrypto> {
+    fn default() -> Self {
+        Self::with_backend(RustCrypto)
+    }
+}
+
+#[cfg(feature = "rust_crypto")]
+impl FromIterator<(String, (Algorithm, PublicKey))> for KeyRing<RustCrypto> {
+    fn from_iter<T: IntoIterator<Item = (String, (Algorithm, PublicKey))>>(iter: T) -> Self {
+        let mut keyring = Self::default();
+        for (id, (algorithm, public_key)) in iter {
+            let prepared = keyring
+                .backend
+                .prepare_verifying_key(algorithm, &public_key);
+            keyring.ring.insert(
+                id,
+                KeyEntry {
+                    raw: (algorithm, public_key),
+                    prepared,
+                },
+            );
+        }
+        keyring
+    }
+}
+
+impl<B: CryptoBackend> KeyRing<B> {
+    /// Create an empty keyring backed by `backend`.
+    pub fn with_backend(backend: B) -> Self {
+        Self {
+            backend,
+            ring: HashMap::new(),
+        }
+    }
+
+    /// Borrow the cryptographic backend configured for this keyring.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
     /// Insert a raw public key under a known identifier. If an identifier is already
     /// known, it will *not* be updated and this method will return false.
     pub fn import_raw(
@@ -256,11 +318,19 @@ impl KeyRing {
         algorithm: Algorithm,
         public_key: Vec<u8>,
     ) -> bool {
-        !self.ring.contains_key(&identifier)
-            && self
-                .ring
-                .insert(identifier, (algorithm, public_key).into())
-                .is_none()
+        if self.ring.contains_key(&identifier) {
+            return false;
+        }
+        let prepared = self.backend.prepare_verifying_key(algorithm, &public_key);
+        self.ring
+            .insert(
+                identifier,
+                KeyEntry {
+                    raw: (algorithm, public_key),
+                    prepared,
+                },
+            )
+            .is_none()
     }
 
     /// Rename a public key from `old_identifier` to `new_identifier`.
@@ -312,10 +382,13 @@ impl KeyRing {
 
     /// Retrieve the algorithm and prepared verification state for a key.
     /// Used by verification to avoid reconstructing verifying keys per request.
-    pub(crate) fn get_prepared(&self, identifier: &String) -> Option<(&Algorithm, &PreparedKey)> {
+    pub(crate) fn get_prepared(
+        &self,
+        identifier: &String,
+    ) -> Option<(Algorithm, &Result<B::VerifyingKey, CryptoError>)> {
         self.ring
             .get(identifier)
-            .map(|entry| (&entry.raw.0, &entry.prepared))
+            .map(|entry| (entry.raw.0, &entry.prepared))
     }
 
     /// Import a single JSON Web Key. This method is fallible.
@@ -323,14 +396,28 @@ impl KeyRing {
     /// # Errors
     ///
     /// Unsupported keys will not be imported, as will keys that failed to
-    /// be inserted
+    /// be inserted.
     pub fn try_import_jwk(&mut self, jwk: &Thumbprintable) -> Result<(), KeyringError> {
-        let thumbprint = jwk.b64_thumbprint();
+        let thumbprint = jwk.b64_thumbprint_with(&self.backend);
         let public_key = jwk.public_key()?;
         let algorithm = jwk.algorithm()?;
-        if !self.import_raw(thumbprint, algorithm, public_key) {
+        let prepared = self
+            .backend
+            .prepare_verifying_key(algorithm, &public_key)
+            .map_err(|err| match err {
+                CryptoError::UnsupportedAlgorithm(_) => KeyringError::UnsupportedAlgorithm,
+                other => KeyringError::ConversionError(other),
+            })?;
+        if self.ring.contains_key(&thumbprint) {
             return Err(KeyringError::KeyAlreadyExists);
         }
+        self.ring.insert(
+            thumbprint,
+            KeyEntry {
+                raw: (algorithm, public_key),
+                prepared: Ok(prepared),
+            },
+        );
         Ok(())
     }
 
@@ -348,9 +435,23 @@ impl KeyRing {
 mod tests {
     use super::*;
 
+    struct DummyBackend;
+    impl CryptoBackend for DummyBackend {
+        type VerifyingKey = ();
+        fn prepare_verifying_key(&self, _: Algorithm, _: &[u8]) -> Result<(), CryptoError> {
+            Ok(())
+        }
+        fn verify(&self, _: Algorithm, _: &(), _: &[u8], _: &[u8]) -> Result<(), CryptoError> {
+            Ok(())
+        }
+        fn sha256(&self, _: &[u8]) -> [u8; 32] {
+            [0; 32]
+        }
+    }
+
     #[test]
     fn try_rename_key_does_not_replace_existing_destination() {
-        let mut keyring = KeyRing::default();
+        let mut keyring = KeyRing::with_backend(DummyBackend);
         let source_key = vec![1; 32];
         let destination_key = vec![2; 32];
         assert!(keyring.import_raw("source".to_string(), Algorithm::Ed25519, source_key.clone()));
@@ -376,7 +477,7 @@ mod tests {
 
     #[test]
     fn try_rename_key_applies_error_precedence_to_same_identifier() {
-        let mut keyring = KeyRing::default();
+        let mut keyring = KeyRing::with_backend(DummyBackend);
         assert!(matches!(
             keyring.try_rename_key("missing".to_string(), "missing".to_string()),
             Err(OperationError::KeyNotPresent)
@@ -401,7 +502,7 @@ mod tests {
 
     #[test]
     fn try_rename_key_with_missing_source_takes_precedence() {
-        let mut keyring = KeyRing::default();
+        let mut keyring = KeyRing::with_backend(DummyBackend);
         let public_key = vec![1; 32];
         assert!(keyring.import_raw(
             "existing".to_string(),
@@ -419,6 +520,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_importing_ed25519_key_from_jwks() {
         let mut keyring = KeyRing::default();
@@ -443,6 +545,7 @@ mod tests {
         assert!(keyring.get(&String::from("test-key-ed25519")).is_some());
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_importing_mldsa44_key_from_jwks() {
         let mldsa_jwk: Thumbprintable =
@@ -458,6 +561,6 @@ mod tests {
             .get(&String::from("XqS8KAWB0Sc42bmWeKxan98eQKcHS4DVOHGc_kr_68E"))
             .unwrap();
         assert_eq!(*alg, Algorithm::MlDsa44);
-        assert_eq!(pk.len(), 1312);
+        assert_eq!(pk.len(), ML_DSA_44_PUBLIC_KEY_LEN);
     }
 }

@@ -20,7 +20,8 @@ use time::UtcDateTime;
 
 use super::ImplementationError;
 use crate::components::{self, CoveredComponent, HTTPField};
-use crate::keyring::{Algorithm, KeyRing, PreparedKey};
+use crate::crypto::{CryptoBackend, CryptoError};
+use crate::keyring::{Algorithm, KeyRing};
 
 static OBSOLETE_LINE_FOLDING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s*\r\n\s+").unwrap());
@@ -298,6 +299,7 @@ pub trait GenerateSignature {
     ) -> Result<Vec<u8>, ImplementationError>;
 }
 
+#[cfg(feature = "rust_crypto")]
 impl GenerateSignature for [u8] {
     fn generate_signature(
         &self,
@@ -326,6 +328,7 @@ impl GenerateSignature for [u8] {
     }
 }
 
+#[cfg(feature = "rust_crypto")]
 impl GenerateSignature for Vec<u8> {
     fn generate_signature(
         &self,
@@ -336,6 +339,7 @@ impl GenerateSignature for Vec<u8> {
     }
 }
 
+#[cfg(feature = "rust_crypto")]
 impl GenerateSignature for [u8; 32] {
     fn generate_signature(
         &self,
@@ -633,9 +637,9 @@ impl MessageVerifier {
     /// # Errors
     ///
     /// Returns `ImplementationErrors` relevant to verifying and parsing.
-    pub fn verify(
+    pub fn verify<B: CryptoBackend>(
         self,
-        keyring: &KeyRing,
+        keyring: &KeyRing<B>,
         key_id: Option<String>,
     ) -> Result<SignatureTiming, ImplementationError> {
         let (algorithm, prepared) = (match key_id {
@@ -652,8 +656,8 @@ impl MessageVerifier {
         .ok_or(ImplementationError::NoSuchKey)?;
         let parameters = &self.parsed.base.parameters;
         if parameters.raw.get("alg").is_some()
-            && parameters.details.algorithm.as_ref() != Some(algorithm)
-            && !matches!(prepared, PreparedKey::Unsupported)
+            && parameters.details.algorithm != Some(algorithm)
+            && !matches!(prepared, Err(CryptoError::UnsupportedAlgorithm(_)))
         {
             return Err(ImplementationError::AlgorithmMismatch);
         }
@@ -661,49 +665,36 @@ impl MessageVerifier {
         let (base_representation, _) = self.parsed.base.into_ascii()?;
         let generation = (UtcDateTime::now() - generation).unsigned_abs();
 
-        match (algorithm, prepared) {
-            (Algorithm::Ed25519, PreparedKey::Ed25519(Some(verifying_key))) => {
-                use ed25519_dalek::{Signature, Verifier};
-
-                let sig = Signature::try_from(self.parsed.signature.as_slice())
-                    .map_err(|_| ImplementationError::InvalidSignatureLength)?;
-
-                let verification = UtcDateTime::now();
-                verifying_key
-                    .verify(base_representation.as_bytes(), &sig)
-                    .map_err(ImplementationError::FailedToVerify)
-                    .map(|()| SignatureTiming {
-                        generation,
-                        verification: (UtcDateTime::now() - verification).unsigned_abs(),
-                    })
+        let verifying_key = match prepared {
+            Ok(key) => key,
+            Err(CryptoError::UnsupportedAlgorithm(alg)) => {
+                return Err(ImplementationError::UnsupportedAlgorithm(*alg));
             }
-            (Algorithm::MlDsa44, PreparedKey::MlDsa44(Some(verifying_key))) => {
-                use ml_dsa::{EncodedSignature, MlDsa44, Signature, Verifier};
+            Err(CryptoError::InvalidKey) => return Err(ImplementationError::InvalidKeyLength),
+            Err(other) => return Err(ImplementationError::FailedToVerify(other.clone())),
+        };
 
-                let encoded =
-                    <&EncodedSignature<MlDsa44>>::try_from(self.parsed.signature.as_slice())
-                        .map_err(|_| ImplementationError::InvalidSignatureLength)?;
-                let sig = Signature::<MlDsa44>::decode(encoded).ok_or_else(|| {
-                    ImplementationError::FailedToVerify(ed25519_dalek::SignatureError::new())
-                })?;
-
-                let verification = UtcDateTime::now();
-                verifying_key
-                    .verify(base_representation.as_bytes(), &sig)
-                    .map_err(|_| {
-                        ImplementationError::FailedToVerify(ed25519_dalek::SignatureError::new())
-                    })
-                    .map(|()| SignatureTiming {
-                        generation,
-                        verification: (UtcDateTime::now() - verification).unsigned_abs(),
-                    })
-            }
-            (Algorithm::Ed25519, PreparedKey::Ed25519(None))
-            | (Algorithm::MlDsa44, PreparedKey::MlDsa44(None)) => {
-                Err(ImplementationError::InvalidKeyLength)
-            }
-            (other, _) => Err(ImplementationError::UnsupportedAlgorithm(*other)),
-        }
+        let verification = UtcDateTime::now();
+        keyring
+            .backend()
+            .verify(
+                algorithm,
+                verifying_key,
+                base_representation.as_bytes(),
+                &self.parsed.signature,
+            )
+            .map_err(|err| match err {
+                CryptoError::UnsupportedAlgorithm(alg) => {
+                    ImplementationError::UnsupportedAlgorithm(alg)
+                }
+                CryptoError::InvalidKey => ImplementationError::InvalidKeyLength,
+                CryptoError::InvalidSignatureLength => ImplementationError::InvalidSignatureLength,
+                other => ImplementationError::FailedToVerify(other),
+            })
+            .map(|()| SignatureTiming {
+                generation,
+                verification: (UtcDateTime::now() - verification).unsigned_abs(),
+            })
     }
 }
 
@@ -750,6 +741,7 @@ mod tests {
         assert_eq!(signature_params, expected_signature_params);
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_verifying_as_http_signature() {
         let test = StandardTestVector {};
@@ -770,13 +762,16 @@ mod tests {
         assert!(timing.verification.as_nanos() > 0);
     }
 
+    #[cfg(feature = "rust_crypto")]
     const TEST_KEY_ID: &str = "poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U";
+    #[cfg(feature = "rust_crypto")]
     const TEST_PUBLIC_KEY: [u8; ed25519_dalek::PUBLIC_KEY_LENGTH] = [
         0x26, 0xb4, 0x0b, 0x8f, 0x93, 0xff, 0xf3, 0xd8, 0x97, 0x11, 0x2f, 0x7e, 0xbc, 0x58, 0x2b,
         0x23, 0x2d, 0xbd, 0x72, 0x51, 0x7d, 0x08, 0x2f, 0xe8, 0x3c, 0xfb, 0x30, 0xdd, 0xce, 0x43,
         0xd1, 0xbb,
     ];
 
+    #[cfg(feature = "rust_crypto")]
     fn keyring_with_test_key() -> KeyRing {
         let mut keyring = KeyRing::default();
         keyring.import_raw(
@@ -787,6 +782,7 @@ mod tests {
         keyring
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_verifying_with_prepared_key() {
         let keyring = keyring_with_test_key();
@@ -798,6 +794,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_importing_invalid_ed25519_key_material_defers_error() {
         let mut keyring = KeyRing::default();
@@ -814,6 +811,7 @@ mod tests {
         assert!(matches!(err, ImplementationError::InvalidKeyLength));
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_verifying_invalid_signature_fails() {
         struct TamperedSignature {}
@@ -885,6 +883,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_verifying_checks_alg_against_key() {
         // RFC 9421 Section 3.2, step 6.
@@ -910,6 +909,7 @@ mod tests {
         assert!(matches!(err, ImplementationError::FailedToVerify(_)));
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_verifying_unsupported_algorithm() {
         let mut keyring = KeyRing::default();
@@ -926,6 +926,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_duplicate_import_keeps_original_key() {
         let mut keyring = keyring_with_test_key();
@@ -935,6 +936,7 @@ mod tests {
         assert!(verifier.verify(&keyring, None).is_ok());
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_verifying_key_from_from_iterator() {
         let keyring = KeyRing::from_iter([(
@@ -945,6 +947,7 @@ mod tests {
         assert!(verifier.verify(&keyring, None).is_ok());
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_verifying_renamed_key() {
         let mut keyring = keyring_with_test_key();
@@ -966,6 +969,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_signing() {
         struct SigningTest {}
