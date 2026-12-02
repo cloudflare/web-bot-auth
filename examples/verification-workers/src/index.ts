@@ -17,6 +17,7 @@ import {
 	SignatureAgentCard,
 	jwkToKeyID,
 	type SignatureAgentEntry,
+	type WebBotJsonWebKey,
 	parseRegistry,
 	parseSignatureAgentCard,
 	sign,
@@ -25,6 +26,7 @@ import {
 } from "web-bot-auth";
 import { signerFromJWK, verifierFromJWK } from "web-bot-auth/crypto";
 import {
+	appendSignature,
 	component,
 	createSignature,
 	verifySignature as verifyMessageSignature,
@@ -36,14 +38,19 @@ import { parseDictionary } from "structured-headers";
 import { generateDebugHTML } from "./debug-html";
 import { invalidHTML, neutralHTML, validHTML } from "./index-html";
 import { proxyDirectoryRequest, readTextWithLimit } from "./proxy-directory";
-import jwk from "../../rfc9421-keys/ed25519.json" assert { type: "json" };
+import ed25519Jwk from "../../rfc9421-keys/ed25519.json" with { type: "json" };
+import mldsa44Jwk from "../../rfc9421-keys/mldsa44.json" with { type: "json" };
 
 const DIRECTORY_MEDIA_TYPE =
 	"application/http-message-signatures-directory+json";
 
+type DirectoryKey = WebBotJsonWebKey & {
+	readonly kid: string;
+	readonly nbf: number;
+};
+
 interface Directory {
-	readonly keys: readonly JsonWebKey[];
-	readonly purpose: string;
+	readonly keys: readonly DirectoryKey[];
 }
 
 function errorMessage(error: unknown): string {
@@ -54,17 +61,25 @@ function errorMessage(error: unknown): string {
 }
 
 async function getExampleDirectory(): Promise<Directory> {
-	const signer = await getSigner();
-	const key = {
-		kid: signer.keyid,
-		kty: jwk.kty,
-		crv: jwk.crv,
-		x: jwk.x,
-		nbf: new Date("2025-04-01").getTime(),
-	};
+	const [ed25519Signer, mldsa44Signer] = await getSigners();
+	const nbf = new Date("2025-04-01").getTime();
 	return {
-		keys: [key],
-		purpose: "rag",
+		keys: [
+			{
+				kid: ed25519Signer.keyid,
+				kty: ed25519Jwk.kty,
+				crv: ed25519Jwk.crv,
+				x: ed25519Jwk.x,
+				nbf,
+			},
+			{
+				kid: mldsa44Signer.keyid,
+				kty: mldsa44Jwk.kty,
+				alg: mldsa44Jwk.alg,
+				pub: mldsa44Jwk.pub,
+				nbf,
+			},
+		],
 	};
 }
 
@@ -105,7 +120,11 @@ function registryResponse(env: Env): Response {
 }
 
 async function getSigner(): Promise<WebBotSigner> {
-	return signerFromJWK(jwk);
+	return signerFromJWK(ed25519Jwk);
+}
+
+async function getSigners(): Promise<readonly WebBotSigner[]> {
+	return Promise.all([signerFromJWK(ed25519Jwk), signerFromJWK(mldsa44Jwk)]);
 }
 
 async function fetchResource(uri: string): Promise<Response> {
@@ -218,7 +237,7 @@ async function fetchDirectory(entry: SignatureAgentEntry, keyid: string) {
 }
 
 async function resolveVerifier(
-	directory: Pick<Directory, "keys">,
+	directory: { readonly keys: readonly WebBotJsonWebKey[] },
 	keyid: string,
 	wellKnown = false
 ) {
@@ -267,7 +286,7 @@ function base64Url(bytes: Uint8Array): string {
 async function signDirectoryResponse(
 	request: Request,
 	response: Response,
-	signer: WebBotSigner
+	signers: readonly WebBotSigner[]
 ) {
 	const digest = await crypto.subtle.digest(
 		"SHA-256",
@@ -290,18 +309,26 @@ async function signDirectoryResponse(
 		request: requestDescriptor,
 	};
 	const created = Math.floor(Date.now() / 1000);
-	return createSignature(responseDescriptor, {
-		label: "binding0",
-		signer,
-		components: [component("@authority", { req: true }), "content-digest"],
-		parameters: {
-			created,
-			expires: created + 300,
-			keyid: signer.keyid,
-			alg: signer.algorithm,
-			tag: "http-message-signatures-directory",
-		},
-	});
+	let headers = new Headers(response.headers);
+	for (const [index, signer] of signers.entries()) {
+		const signed = await createSignature(responseDescriptor, {
+			label: `binding${index}`,
+			signer,
+			components: [component("@authority", { req: true }), "content-digest"],
+			parameters: {
+				created,
+				expires: created + 300,
+				keyid: signer.keyid,
+				alg: signer.algorithm,
+				tag: "http-message-signatures-directory",
+			},
+		});
+		headers = appendSignature(headers, signed);
+	}
+	return {
+		signature: headers.get("signature") ?? "",
+		signatureInput: headers.get("signature-input") ?? "",
+	};
 }
 
 const SignatureValidationStatus = {
@@ -318,8 +345,9 @@ async function verifySignature(
 		return SignatureValidationStatus.NEUTRAL;
 	}
 
+	let verified: { readonly label: string; readonly algorithm: string };
 	try {
-		await verify(request, {
+		verified = await verify(request, {
 			async resolver(candidate) {
 				const entry = candidate.signatureAgent;
 				return entry === undefined
@@ -331,7 +359,9 @@ async function verifySignature(
 		return SignatureValidationStatus.INVALID(errorMessage(e));
 	}
 
-	console.log("Signature verified successfully");
+	console.log(
+		`Signature verified successfully (${verified.label}:${verified.algorithm})`
+	);
 	const signatureAgent = request.headers.get("Signature-Agent");
 	if (signatureAgent !== null) {
 		console.log(`Signature-Agent: "${signatureAgent}"`);
@@ -371,7 +401,7 @@ export default {
 			const signedHeaders = await signDirectoryResponse(
 				request,
 				response,
-				await getSigner()
+				await getSigners()
 			);
 			response.headers.set("Signature", signedHeaders.signature);
 			response.headers.set("Signature-Input", signedHeaders.signatureInput);

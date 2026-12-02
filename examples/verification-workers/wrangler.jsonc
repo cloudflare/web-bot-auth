@@ -10,6 +10,7 @@
 	],
 	"main": "src/index.ts",
 	"compatibility_date": "2025-04-06",
+	"compatibility_flags": ["webcrypto_modern_algorithms"],
 	"observability": {
 		"enabled": true,
 	},

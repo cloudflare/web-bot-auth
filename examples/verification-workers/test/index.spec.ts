@@ -20,10 +20,12 @@ import {
 	SELF,
 } from "cloudflare:test";
 import { afterEach, describe, it, expect, vi } from "vitest";
+import { appendSignature } from "http-message-sig";
 import { sign } from "web-bot-auth";
 import { signerFromJWK, verifierFromJWK } from "web-bot-auth/crypto";
 import worker from "../src/index";
 import jwk from "../../rfc9421-keys/ed25519.json" with { type: "json" };
+import mldsa44Jwk from "../../rfc9421-keys/mldsa44.json" with { type: "json" };
 import draftVectors from "./draft-ietf-webbotauth-httpsig-protocol-01.json" with { type: "json" };
 
 // For now, you'll need to do something like this to get a correctly-typed
@@ -200,7 +202,16 @@ describe("/.well-known/http-message-signatures-directory endpoint", () => {
 		);
 		expect(response.headers.get("Signature")).toBeTruthy();
 		expect(response.headers.get("Signature-Input")).toBeTruthy();
-		expect(await response.json()).toMatchObject({ purpose: "rag" });
+		const body = await response.json<{
+			keys: { kty: string; alg?: string; crv?: string }[];
+		}>();
+		expect("purpose" in body).toBe(false);
+		expect(body.keys).toHaveLength(2);
+		expect(body.keys.map((key) => key.kty)).toEqual(["OKP", "AKP"]);
+		expect(response.headers.get("Signature-Input")).toContain('alg="ed25519"');
+		expect(response.headers.get("Signature-Input")).toContain(
+			'alg="ml-dsa-44"'
+		);
 	});
 });
 
@@ -346,6 +357,71 @@ describe("/v0/api/verify endpoint", () => {
 		expect(await response.text()).toContain(
 			"well-known JWK kid must match its thumbprint"
 		);
+	});
+
+	it("verifies ML-DSA-44 and prefers it over Ed25519 without fallback", async () => {
+		const directory = await worker.fetch(
+			new IncomingRequest(
+				`${signatureAgentOrigin}/.well-known/http-message-signatures-directory`
+			),
+			env,
+			createExecutionContext()
+		);
+		const fetch = vi.fn(async () => directory.clone());
+		vi.stubGlobal("fetch", fetch);
+		const verifyWith = (headers: Headers) =>
+			worker
+				.fetch(
+					new IncomingRequest(`${sampleURL}/v0/api/verify`, { headers }),
+					env,
+					createExecutionContext()
+				)
+				.then((r) => r.text());
+		const flip = (sig: string, label: string) =>
+			sig.replace(
+				new RegExp(`${label}=:([A-Za-z0-9+/])`),
+				(_, ch: string) => `${label}=:${ch === "A" ? "B" : "A"}`
+			);
+		const expires = new Date(Date.now() + 300_000);
+		const [edSigner, pqSigner] = await Promise.all([
+			signerFromJWK(jwk),
+			signerFromJWK(mldsa44Jwk),
+		]);
+
+		const pqReq = new IncomingRequest(`${sampleURL}/v0/api/verify`, {
+			headers: { "Signature-Agent": `sig1="${signatureAgentOrigin}"` },
+		});
+		expect(
+			await verifyWith(
+				appendSignature(
+					pqReq.headers,
+					await sign(pqReq, { expires, signer: pqSigner })
+				)
+			)
+		).toBe("valid");
+
+		const dualReq = new IncomingRequest(`${sampleURL}/v0/api/verify`, {
+			headers: {
+				"Signature-Agent": `sig1="${signatureAgentOrigin}", sig2="${signatureAgentOrigin}"`,
+			},
+		});
+		const headers = appendSignature(
+			appendSignature(
+				dualReq.headers,
+				await sign(dualReq, { label: "sig1", expires, signer: edSigner })
+			),
+			await sign(dualReq, { label: "sig2", expires, signer: pqSigner })
+		);
+		expect(await verifyWith(headers)).toBe("valid");
+		expect(fetch).toHaveBeenCalledTimes(2);
+
+		const badEd = new Headers(headers);
+		badEd.set("Signature", flip(headers.get("Signature") ?? "", "sig1"));
+		expect(await verifyWith(badEd)).toBe("valid");
+
+		const badPq = new Headers(headers);
+		badPq.set("Signature", flip(headers.get("Signature") ?? "", "sig2"));
+		expect(await verifyWith(badPq)).toContain("invalid:");
 	});
 });
 
