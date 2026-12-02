@@ -18,6 +18,9 @@
 /// to parse it from an incoming message.
 pub mod components;
 
+/// Pluggable cryptographic backend trait and default pure-Rust implementation.
+pub mod crypto;
+
 /// Implementation of a JSON Web Key manager suitable for use with `web-bot-auth`. Can be used for arbitrary
 /// HTTP message signatures as well.
 pub mod keyring;
@@ -29,6 +32,7 @@ pub mod message_signatures;
 pub mod registry;
 
 use components::{CoveredComponent, HTTPField, HTTPFieldParameters};
+use crypto::{CryptoBackend, CryptoError};
 use keyring::{Algorithm, KeyRing};
 use message_signatures::{
     MessageVerifier, ParsedLabel, SecurityAdvisory, SignatureTiming, SignedMessage,
@@ -74,7 +78,7 @@ pub enum ImplementationError {
     InvalidSignatureLength,
     /// Verification of a parsed signature against a resolved key failed, indicating
     /// the signature was invalid.
-    FailedToVerify(ed25519_dalek::SignatureError),
+    FailedToVerify(CryptoError),
     /// A valid signature base must contain only ASCII characters; this error is thrown
     /// if that's not the case. This may be thrown if some of the headers included in
     /// covered components contained non-ASCII characters, for example. This will be thrown
@@ -520,9 +524,9 @@ impl WebBotAuthVerifier {
     /// or [`WebBotAuthError::SignatureIsExpired`] before cryptographic verification.
     /// That matches the TypeScript `web-bot-auth` verifier. Callers that must
     /// process expired-but-valid signatures can opt into [`Self::verify_ignore_expiry`].
-    pub fn verify(
+    pub fn verify<B: CryptoBackend>(
         self,
-        keyring: &KeyRing,
+        keyring: &KeyRing<B>,
         key_id: Option<String>,
     ) -> Result<SignatureTiming, ImplementationError> {
         let advisory = self
@@ -559,9 +563,9 @@ impl WebBotAuthVerifier {
     /// RFC 9421 leaves enforcement of application requirements such as expiry
     /// to the application; this opt-in serves verifiers that need to parse and
     /// judge such signatures themselves rather than reject them up front.
-    pub fn verify_ignore_expiry(
+    pub fn verify_ignore_expiry<B: CryptoBackend>(
         self,
-        keyring: &KeyRing,
+        keyring: &KeyRing<B>,
         key_id: Option<String>,
     ) -> Result<AdvisoryVerification, ImplementationError> {
         self.reject_shared_hmac(keyring, key_id.as_ref())?;
@@ -577,9 +581,9 @@ impl WebBotAuthVerifier {
         Ok(AdvisoryVerification { timing, advisory })
     }
 
-    fn resolved_key_algorithm(
+    fn resolved_key_algorithm<B: CryptoBackend>(
         &self,
-        keyring: &KeyRing,
+        keyring: &KeyRing<B>,
         key_id: Option<&String>,
     ) -> Option<Algorithm> {
         key_id
@@ -595,9 +599,9 @@ impl WebBotAuthVerifier {
             .map(|(alg, _)| *alg)
     }
 
-    fn check_allowed_algorithm(
+    fn check_allowed_algorithm<B: CryptoBackend>(
         &self,
-        keyring: &KeyRing,
+        keyring: &KeyRing<B>,
         key_id: Option<&String>,
     ) -> Result<(), ImplementationError> {
         let Some(allowed) = &self.allowed_algorithms else {
@@ -615,9 +619,9 @@ impl WebBotAuthVerifier {
     /// Web Bot Auth and is not enforced for generic HTTP message signatures. While shared HMAC is
     /// not supported in underlying keyrings today, this enforces the contract at the Web Bot Auth
     /// level rather than render the generic HTTP message signatures library non-compliant.
-    fn reject_shared_hmac(
+    fn reject_shared_hmac<B: CryptoBackend>(
         &self,
-        keyring: &KeyRing,
+        keyring: &KeyRing<B>,
         key_id: Option<&String>,
     ) -> Result<(), ImplementationError> {
         let parameters = &self.message_verifier.parsed.base.parameters;
@@ -641,8 +645,10 @@ impl WebBotAuthVerifier {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "rust_crypto")]
     use std::time::Duration;
 
+    #[cfg(feature = "rust_crypto")]
     use indexmap::IndexMap;
 
     use super::*;
@@ -856,6 +862,7 @@ mod tests {
         assert!(WebBotAuthVerifier::parse(&ignored).is_err());
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_verifying_as_web_bot_auth() {
         let test = StandardTestVector {};
@@ -888,6 +895,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_verify_ignore_expiry_on_expired_signature() {
         let test = StandardTestVector {};
@@ -910,6 +918,7 @@ mod tests {
         assert!(!outcome.advisory.nonce_is_invalid.unwrap_or(true));
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_verify_rejects_created_in_the_future() {
         use ed25519_dalek::{Signer, SigningKey};
@@ -1001,6 +1010,7 @@ mod tests {
         assert!(!outcome.advisory.is_expired.unwrap_or(true));
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_verify_rejects_shared_hmac() {
         use ed25519_dalek::{Signer, SigningKey};
@@ -1104,6 +1114,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_signing_then_verifying() {
         struct MyTest {
@@ -1360,6 +1371,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_signature_agents_are_parsed_with_fallback() {
         struct StandardTestVector {}
@@ -1413,6 +1425,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_signature_agents_are_parsed_correctly() {
         struct StandardTestVector {}
@@ -1485,6 +1498,7 @@ mod tests {
             }
         }
 
+        #[cfg(feature = "rust_crypto")]
         fn from_vector(v: &serde_json::Value) -> Self {
             let target = url::Url::parse(v["target_url"].as_str().unwrap()).unwrap();
             Self {
@@ -1545,6 +1559,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_mldsa44_and_dual_vectors() {
         let arch: Vec<serde_json::Value> = serde_json::from_str(include_str!(
@@ -1629,6 +1644,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_mldsa44_signing_then_verifying() {
         use base64::{Engine as _, engine::general_purpose};
@@ -1660,5 +1676,103 @@ mod tests {
         let verifier = WebBotAuthVerifier::parse(&msg).unwrap();
         assert_eq!(verifier.get_parsed_label().signature.len(), 2420);
         verifier.verify(&keyring, None).unwrap();
+    }
+
+    #[test]
+    fn test_custom_crypto_backend_and_hmac_rejection() {
+        use std::borrow::Cow;
+        use std::time::Duration;
+
+        struct StubBackend;
+        impl CryptoBackend for StubBackend {
+            type VerifyingKey = Vec<u8>;
+            fn prepare_verifying_key(
+                &self,
+                _: Algorithm,
+                pk: &[u8],
+            ) -> Result<Vec<u8>, CryptoError> {
+                Ok(pk.to_vec())
+            }
+            fn verify(
+                &self,
+                alg: Algorithm,
+                k: &Vec<u8>,
+                msg: &[u8],
+                sig: &[u8],
+            ) -> Result<(), CryptoError> {
+                assert_ne!(
+                    alg,
+                    Algorithm::HmacSha256,
+                    "HMAC must be rejected before backend"
+                );
+                (sig == [k.as_slice(), msg].concat().as_slice())
+                    .then_some(())
+                    .ok_or(CryptoError::VerificationFailed(Cow::Borrowed("mismatch")))
+            }
+            fn sha256(&self, _: &[u8]) -> [u8; 32] {
+                [0; 32]
+            }
+        }
+        struct StubSigner(Vec<u8>);
+        impl message_signatures::GenerateSignature for StubSigner {
+            fn generate_signature(
+                &self,
+                _: Algorithm,
+                msg: &[u8],
+            ) -> Result<Vec<u8>, ImplementationError> {
+                Ok([self.0.as_slice(), msg].concat())
+            }
+        }
+
+        let mut keyring = KeyRing::with_backend(StubBackend);
+        assert!(keyring.import_raw("k1".into(), Algorithm::MlDsa44, b"pub".to_vec()));
+        assert!(keyring.import_raw("hmac".into(), Algorithm::HmacSha256, b"sec".to_vec()));
+
+        let mut msg = TestMessage::new(String::new(), String::new());
+        message_signatures::MessageSigner {
+            keyid: "k1".into(),
+            nonce: "n".into(),
+            tag: "web-bot-auth".into(),
+        }
+        .generate_signature_headers_content(
+            &mut msg,
+            Duration::from_secs(60),
+            Algorithm::MlDsa44,
+            &StubSigner(b"pub".to_vec()),
+        )
+        .unwrap();
+        WebBotAuthVerifier::parse(&msg)
+            .unwrap()
+            .verify(&keyring, None)
+            .unwrap();
+
+        let now = time::UtcDateTime::now().unix_timestamp();
+        let hmac_msg = TestMessage::new(
+            format!(
+                r#"sig1=("@authority");created={};expires={};keyid="hmac";tag="web-bot-auth""#,
+                now - 10,
+                now + 60
+            ),
+            "sig1=:AAAA:".into(),
+        );
+        for res in [
+            WebBotAuthVerifier::parse_all(&hmac_msg)
+                .unwrap()
+                .remove(0)
+                .verify(&keyring, None)
+                .map(|_| ()),
+            WebBotAuthVerifier::parse_all(&hmac_msg)
+                .unwrap()
+                .remove(0)
+                .verify_ignore_expiry(&keyring, None)
+                .map(|_| ()),
+        ] {
+            assert!(matches!(
+                res,
+                Err(ImplementationError::UnsupportedAlgorithm(
+                    Algorithm::HmacSha256
+                ))
+            ));
+        }
     }
 }
