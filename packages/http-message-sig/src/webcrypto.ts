@@ -12,6 +12,7 @@ function rsaHashName(algorithm: KeyAlgorithm): string | undefined {
 
 function signatureAlgorithm(key: CryptoKey): string {
   if (key.algorithm.name === "Ed25519") return "ed25519";
+  if (key.algorithm.name === "ML-DSA-44") return "ml-dsa-44";
   if (
     key.algorithm.name === "RSA-PSS" &&
     rsaHashName(key.algorithm) === "SHA-512"

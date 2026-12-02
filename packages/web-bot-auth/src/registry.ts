@@ -18,8 +18,13 @@ export type SignatureAgentHeader =
       entries: SignatureAgentEntry[];
     };
 
+export type WebBotJsonWebKey = JsonWebKey & {
+  readonly pub?: string;
+  readonly priv?: string;
+};
+
 export interface JSONWebKeySet {
-  keys: JsonWebKey[];
+  keys: WebBotJsonWebKey[];
 }
 
 export interface WebBotAuthMetadata {
@@ -112,7 +117,7 @@ function jwksValue(value: unknown): JSONWebKeySet | undefined {
   if (!isRecord(value) || !Array.isArray(value.keys)) {
     throw new Error("jwks must be a JWK Set");
   }
-  const keys: JsonWebKey[] = [];
+  const keys: WebBotJsonWebKey[] = [];
   for (const key of value.keys) {
     if (!isRecord(key)) {
       throw new Error("jwks keys must be objects");

@@ -1,9 +1,20 @@
+export type ThumbprintJwk = JsonWebKey & {
+  readonly pub?: string;
+};
+
 // Computes the first part of the JWK thumbprint as defined in RFC 7638
 // jwk is the JWK to compute the thumbprint for
-export const jwkThumbprintPreCompute = (jwk: JsonWebKey): Uint8Array => {
+export const jwkThumbprintPreCompute = (jwk: ThumbprintJwk): Uint8Array => {
   const encoder = new TextEncoder();
 
   switch (jwk.kty) {
+    case "AKP":
+      if (typeof jwk.alg !== "string" || typeof jwk.pub !== "string") {
+        throw new Error("AKP JWK requires alg and pub");
+      }
+      return encoder.encode(
+        `{"alg":"${jwk.alg}","kty":"AKP","pub":"${jwk.pub}"}`
+      );
     // Defined in Section 3.2 of RFC 7638
     case "EC":
       return encoder.encode(
@@ -25,7 +36,7 @@ export const jwkThumbprintPreCompute = (jwk: JsonWebKey): Uint8Array => {
 // hash is the hash function to use (e.g. SHA-256)
 // decode is the function to decode the hash value (e.g. base64url)
 export const jwkThumbprint = async (
-  jwk: JsonWebKey,
+  jwk: ThumbprintJwk,
   hash: (b: BufferSource) => Promise<ArrayBuffer>,
   decode: (s: ArrayBuffer) => string
 ): Promise<string> => {
