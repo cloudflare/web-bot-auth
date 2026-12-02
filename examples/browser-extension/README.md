@@ -3,7 +3,14 @@
 ![GitHub License](https://img.shields.io/github/license/cloudflareresearch/web-bot-auth)
 ![GitHub Release](https://img.shields.io/github/v/release/cloudflareresearch/web-bot-auth)
 
-Chrome browser extension adding HTTP Message Signature on all outgoing requests as defined by [RFC 9421](https://datatracker.ietf.org/doc/html/rfc9421). Specification is in [draft-meunier-webbotauth-httpsig-protocol](https://datatracker.ietf.org/doc/draft-meunier-webbotauth-httpsig-protocol/).
+Chrome browser extension adding Web Bot Auth compliant HTTP Message Signatures on all outgoing requests as defined in [draft-ietf-webbotauth-httpsig-protocol](https://datatracker.ietf.org/doc/draft-ietf-webbotauth-httpsig-protocol/).
+
+> [!WARNING]
+> This example is primarily targeted at remote browser platforms that wish to provide a stable cryptographic identifier for their traffic. Quoting [draft-ietf-webbotauth-httpsig-protocol-01](https://datatracker.ietf.org/doc/html/draft-ietf-webbotauth-httpsig-protocol-01#name-identification-and-correlat):
+>
+> > This protocol enables receivers to recognise requests that carry the same identifier and to correlate them, including across origins. Key rotation does not prevent this correlation when the identifier remains unchanged (Section 4.2). This protocol is unsuitable for agents that need to avoid such identification.
+> >
+> > Agents whose identifier would be associated with an individual human, rather than a service or role, expose that person to the same correlation. This protocol is not suited to such deployments.
 
 ## Tables of Content
 
