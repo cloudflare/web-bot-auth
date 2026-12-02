@@ -17,7 +17,7 @@ TypeScript helpers for Web Bot Auth, as described in [draft-meunier-webbotauth-h
 ## Features
 
 - Web Bot Auth request signing and verification policy
-- Ed25519 and RSA-PSS/SHA-512 JWK signers and verifiers
+- Ed25519, ML-DSA-44, and RSA-PSS/SHA-512 JWK signers and verifiers
 - `Signature-Agent`, registry, and Signature Agent Card parsers
 - TypeScript types
 

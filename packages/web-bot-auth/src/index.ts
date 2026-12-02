@@ -27,6 +27,7 @@ import {
   type SignatureAgentEntry,
   type SignatureAgentHeader,
   type WebBotAuthMetadata,
+  type WebBotJsonWebKey,
 } from "./registry";
 
 export { jwkToKeyID };
@@ -40,6 +41,7 @@ export {
   type SignatureAgentEntry,
   type SignatureAgentHeader,
   type WebBotAuthMetadata,
+  type WebBotJsonWebKey,
 };
 export type { RequestDescriptor, SignatureFields } from "http-message-sig";
 
@@ -49,7 +51,21 @@ export const HTTP_MESSAGE_SIGNATURES_DIRECTORY =
   "/.well-known/http-message-signatures-directory";
 export const NONCE_LENGTH_IN_BYTES = 64;
 
-export type WebBotAlgorithm = "ed25519" | "rsa-pss-sha512";
+export type WebBotAlgorithm = "ed25519" | "rsa-pss-sha512" | "ml-dsa-44";
+
+export const DEFAULT_ALGORITHMS: readonly WebBotAlgorithm[] = Object.freeze([
+  "ml-dsa-44",
+  "ed25519",
+  "rsa-pss-sha512",
+]);
+
+function isWebBotAlgorithm(algorithm: string): algorithm is WebBotAlgorithm {
+  return (
+    algorithm === "ed25519" ||
+    algorithm === "rsa-pss-sha512" ||
+    algorithm === "ml-dsa-44"
+  );
+}
 
 export interface WebBotSigner extends Signer {
   readonly algorithm: WebBotAlgorithm;
@@ -85,6 +101,12 @@ export interface UntrustedWebBotSignatureCandidate {
   readonly keyid: string;
   readonly algorithm?: WebBotAlgorithm;
   readonly signatureAgent?: SignatureAgentEntry;
+}
+
+export interface UntrustedWebBotSignatureInfo {
+  readonly label: string;
+  readonly algorithm?: string;
+  readonly keyid?: string;
 }
 
 export interface VerifiedWebBotSignature<
@@ -305,10 +327,7 @@ function signingOptions(
     readonly signer: Pick<WebBotSigner, "algorithm" | "keyid">;
   }
 ) {
-  if (
-    options.signer.algorithm !== "ed25519" &&
-    options.signer.algorithm !== "rsa-pss-sha512"
-  ) {
+  if (!isWebBotAlgorithm(options.signer.algorithm)) {
     return policyError("signer algorithm is unsupported");
   }
   if (options.signer.keyid === "") {
@@ -367,11 +386,7 @@ function profileCandidate(
   candidate: UntrustedSignatureCandidate
 ): UntrustedWebBotSignatureCandidate {
   const { algorithm, parameters, components, label } = candidate;
-  if (
-    algorithm !== undefined &&
-    algorithm !== "ed25519" &&
-    algorithm !== "rsa-pss-sha512"
-  ) {
+  if (algorithm !== undefined && !isWebBotAlgorithm(algorithm)) {
     return policyError("signed algorithm is unsupported");
   }
   const keyid = parameters.keyid;
@@ -398,15 +413,120 @@ function profileCandidate(
   return Object.freeze({ keyid, algorithm, signatureAgent: agent });
 }
 
+export function listSignatures(
+  request: Request | RequestDescriptor
+): readonly UntrustedWebBotSignatureInfo[] {
+  const inputHeader = requestHeader(request, "signature-input");
+  if (inputHeader === undefined) return Object.freeze([]);
+  let dictionary: ReturnType<typeof parseDictionary>;
+  try {
+    dictionary = parseDictionary(inputHeader);
+  } catch (error) {
+    throw new SignatureError(
+      SignatureErrorCode.MalformedField,
+      "Malformed Signature-Input",
+      error
+    );
+  }
+  const entries: UntrustedWebBotSignatureInfo[] = [];
+  for (const [label, member] of dictionary) {
+    if (!isInnerList(member)) continue;
+    if (member[1].get("tag") !== HTTP_MESSAGE_SIGNATURE_TAG) continue;
+    const alg = member[1].get("alg");
+    const keyid = member[1].get("keyid");
+    entries.push(
+      Object.freeze({
+        label,
+        algorithm: typeof alg === "string" ? alg : undefined,
+        keyid: typeof keyid === "string" ? keyid : undefined,
+      })
+    );
+  }
+  return Object.freeze(entries);
+}
+
+function selectLabel(
+  request: Request | RequestDescriptor,
+  algorithms: readonly WebBotAlgorithm[]
+): string | undefined {
+  const inputHeader = requestHeader(request, "signature-input");
+  if (inputHeader === undefined) return undefined;
+  let dictionary: ReturnType<typeof parseDictionary>;
+  try {
+    dictionary = parseDictionary(inputHeader);
+  } catch {
+    return undefined;
+  }
+
+  let wbaCount = 0;
+  const candidates: { readonly label: string; readonly rank?: number }[] = [];
+  for (const [label, member] of dictionary) {
+    if (!isInnerList(member)) continue;
+    if (member[1].get("tag") !== HTTP_MESSAGE_SIGNATURE_TAG) continue;
+    wbaCount += 1;
+    const alg = member[1].get("alg");
+    if (alg === undefined) {
+      candidates.push({ label });
+      continue;
+    }
+    if (typeof alg !== "string") {
+      throw new SignatureError(
+        SignatureErrorCode.MalformedField,
+        "alg must be a string"
+      );
+    }
+    const rank = isWebBotAlgorithm(alg) ? algorithms.indexOf(alg) : -1;
+    if (rank !== -1) {
+      candidates.push({ label, rank });
+    }
+  }
+
+  if (wbaCount === 0) {
+    if (dictionary.size <= 1) return undefined;
+    return policyError("no web-bot-auth signature found");
+  }
+  if (candidates.length === 0) {
+    return policyError("no signature matches allowed algorithms");
+  }
+  if (candidates.length === 1) {
+    return candidates[0].label;
+  }
+
+  let bestRank = Number.POSITIVE_INFINITY;
+  let bestLabels: string[] = [];
+  for (const candidate of candidates) {
+    if (candidate.rank === undefined) {
+      throw new SignatureError(
+        SignatureErrorCode.LabelRequired,
+        "An explicit label is required when multiple signatures include an unspecified algorithm"
+      );
+    }
+    if (candidate.rank < bestRank) {
+      bestRank = candidate.rank;
+      bestLabels = [candidate.label];
+    } else if (candidate.rank === bestRank) {
+      bestLabels.push(candidate.label);
+    }
+  }
+  if (bestLabels.length !== 1) {
+    throw new SignatureError(
+      SignatureErrorCode.LabelRequired,
+      "An explicit label is required when multiple signatures share the highest-precedence algorithm"
+    );
+  }
+  return bestLabels[0];
+}
+
 export async function verify<V extends WebBotVerifier>(
   request: Request | RequestDescriptor,
   options: VerifyOptions<V>
 ): Promise<VerifiedWebBotSignature<V>> {
-  const algorithms = options.algorithms ?? ["ed25519", "rsa-pss-sha512"];
+  const algorithms = options.algorithms ?? DEFAULT_ALGORITHMS;
+  const label = options.label ?? selectLabel(request, algorithms);
   const now = seconds(options.now ?? new Date(), "now");
   let selected: UntrustedWebBotSignatureCandidate | undefined;
   const verified = await verifySignature(request, {
-    label: options.label,
+    label,
     policy: {
       algorithms,
       requiredComponents: [],

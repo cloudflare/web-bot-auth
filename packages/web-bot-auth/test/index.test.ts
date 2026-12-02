@@ -2,6 +2,7 @@ import { appendSignature, createSignature, component } from "http-message-sig";
 import { describe, expect, it, vi } from "vitest";
 import {
   generateNonce,
+  listSignatures,
   sign,
   signSync,
   validateNonce,
@@ -12,6 +13,7 @@ import {
   type WebBotVerifier,
 } from "../src/index";
 import { signerFromJWK, verifierFromJWK } from "../src/crypto";
+import mldsa44Jwk from "../../../examples/rfc9421-keys/mldsa44.json";
 import vectors1 from "./test_data/web_bot_auth_architecture_v1.json";
 import vectors2 from "./test_data/web_bot_auth_architecture_v2.json";
 
@@ -547,5 +549,165 @@ describe("JWK binding", () => {
     await expect(
       signerFromJWK({ ...ed25519Jwk, alg: "PS512" })
     ).rejects.toThrow("Ed25519 JWK alg");
+  });
+
+  it("rejects non-ML-DSA-44 AKP keys", async () => {
+    await expect(
+      verifierFromJWK({ ...mldsa44Jwk, alg: "ML-DSA-65" })
+    ).rejects.toThrow("Ed25519, ML-DSA-44, or RSA-PSS/SHA-512");
+    await expect(
+      verifierFromJWK({ kty: "AKP", alg: "ML-DSA-44" })
+    ).rejects.toThrow("ML-DSA-44 JWK requires pub");
+  });
+
+  it("rejects ML-DSA-44 signer JWKs restricted from signing", async () => {
+    await expect(
+      signerFromJWK({ ...mldsa44Jwk, key_ops: ["verify"] })
+    ).rejects.toThrow();
+    await expect(
+      signerFromJWK({ ...mldsa44Jwk, use: "enc" })
+    ).rejects.toThrow();
+  });
+});
+
+describe("ML-DSA-44", () => {
+  it("signs, verifies, and applies precedence on single and dual requests", async () => {
+    const [edSigner, edVerifier, pqSigner, pqVerifier] = await Promise.all([
+      signerFromJWK(ed25519Jwk),
+      verifierFromJWK(ed25519Jwk),
+      signerFromJWK(mldsa44Jwk),
+      verifierFromJWK(mldsa44Jwk),
+    ]);
+    const verifiers = new Map([
+      [edVerifier.keyid, edVerifier],
+      [pqVerifier.keyid, pqVerifier],
+    ]);
+    const resolver = ({ keyid }: { readonly keyid: string }) => {
+      const v = verifiers.get(keyid);
+      if (v === undefined) throw new Error(`unknown key ${keyid}`);
+      return v;
+    };
+
+    const single = new Request("https://example.com", {
+      headers: { "signature-agent": 'sig1="https://bot.example"' },
+    });
+    await expect(
+      verify(await signedRequest(single, pqSigner), { resolver, now })
+    ).resolves.toMatchObject({
+      algorithm: "ml-dsa-44",
+      keyid: pqSigner.keyid,
+      signatureAgent: { label: "sig1", uri: "https://bot.example" },
+    });
+
+    const base = new Request("https://example.com", {
+      headers: {
+        "signature-agent":
+          'sig1="https://bot.example", sig2="https://bot.example"',
+      },
+    });
+    const headers = appendSignature(
+      appendSignature(
+        base.headers,
+        await sign(base, { signer: edSigner, label: "sig1", created, expires })
+      ),
+      await sign(base, { signer: pqSigner, label: "sig2", created, expires })
+    );
+    const dual = new Request(base, { headers });
+
+    const spyResolver = vi.fn(resolver);
+    await expect(
+      verify(dual, { resolver: spyResolver, now })
+    ).resolves.toMatchObject({ algorithm: "ml-dsa-44", label: "sig2" });
+    expect(spyResolver).toHaveBeenCalledTimes(1);
+
+    for (const opts of [
+      { algorithms: ["ed25519", "ml-dsa-44"] as const },
+      { algorithms: ["ed25519"] as const },
+      { label: "sig1" },
+    ]) {
+      await expect(
+        verify(dual, { ...opts, resolver, now })
+      ).resolves.toMatchObject({ algorithm: "ed25519", label: "sig1" });
+    }
+
+    const tampered = new Headers(headers);
+    tampered.set(
+      "signature",
+      (headers.get("signature") ?? "").replace(
+        /sig2=:([A-Za-z0-9+/])/,
+        (_, ch: string) => `sig2=:${ch === "A" ? "B" : "A"}`
+      )
+    );
+    await expect(
+      verify(new Request(base, { headers: tampered }), { resolver, now })
+    ).rejects.toThrow("Signature verification failed");
+
+    const malformed = new Headers(headers);
+    malformed.set(
+      "signature-input",
+      (headers.get("signature-input") ?? "").replace(
+        /(sig2=\([^)]*\));created=\d+;/,
+        "$1;"
+      )
+    );
+    await expect(
+      verify(new Request(base, { headers: malformed }), { resolver, now })
+    ).rejects.toThrow("created");
+
+    expect(listSignatures(dual)).toEqual([
+      { label: "sig1", algorithm: "ed25519", keyid: edSigner.keyid },
+      { label: "sig2", algorithm: "ml-dsa-44", keyid: pqSigner.keyid },
+    ]);
+  });
+
+  it("ignores non-web-bot-auth signatures and rejects ambiguous ties", async () => {
+    const [edSigner, edVerifier] = await Promise.all([
+      signerFromJWK(ed25519Jwk),
+      verifierFromJWK(ed25519Jwk),
+    ]);
+    const base = new Request("https://example.com");
+    const wba = await sign(base, {
+      signer: edSigner,
+      label: "sig1",
+      created,
+      expires,
+    });
+    const params = {
+      created: Math.floor(created.getTime() / 1000),
+      expires: Math.floor(expires.getTime() / 1000),
+      keyid: edSigner.keyid,
+    };
+    const withExtra = (other: SignatureFields) =>
+      new Request(base, {
+        headers: appendSignature(appendSignature(base.headers, wba), other),
+      });
+
+    const foreign = await createSignature(base, {
+      signer: edSigner,
+      label: "cdn",
+      components: ["@authority"],
+      parameters: { ...params, alg: edSigner.algorithm, tag: "other-app" },
+    });
+    await expect(
+      verify(withExtra(foreign), { resolver: () => edVerifier, now })
+    ).resolves.toMatchObject({ label: "sig1", algorithm: "ed25519" });
+
+    const tied = await sign(base, {
+      signer: edSigner,
+      label: "sig2",
+      created,
+      expires,
+    });
+    const noAlg = await createSignature(base, {
+      signer: edSigner,
+      label: "sig2",
+      components: ["@authority"],
+      parameters: { ...params, tag: "web-bot-auth" },
+    });
+    for (const extra of [tied, noAlg]) {
+      await expect(
+        verify(withExtra(extra), { resolver: () => edVerifier, now })
+      ).rejects.toThrow("explicit label is required");
+    }
   });
 });
