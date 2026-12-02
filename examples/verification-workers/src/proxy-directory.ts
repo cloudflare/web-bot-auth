@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { HTTP_MESSAGE_SIGNATURES_DIRECTORY } from "web-bot-auth";
+import {
+	HTTP_MESSAGE_SIGNATURES_DIRECTORY,
+	parseSignatureAgentCard,
+} from "web-bot-auth";
+import { fetchSelfResource, inspectDirectory } from "./index";
 
 const DIRECTORY_FETCH_TIMEOUT_MS = 5_000;
 const DIRECTORY_RESPONSE_MAX_BYTES = 64_000;
@@ -174,10 +178,12 @@ export async function proxyDirectoryRequest(
 
 	let response: Response;
 	try {
-		response = await fetch(parsed.toString(), {
-			redirect: "manual",
-			signal: AbortSignal.timeout(DIRECTORY_FETCH_TIMEOUT_MS),
-		});
+		response =
+			(await fetchSelfResource(parsed, env)) ??
+			(await fetch(parsed.toString(), {
+				redirect: "manual",
+				signal: AbortSignal.timeout(DIRECTORY_FETCH_TIMEOUT_MS),
+			}));
 	} catch {
 		return errorResponse("Directory fetch failed", 502);
 	}
@@ -198,11 +204,21 @@ export async function proxyDirectoryRequest(
 		);
 	}
 
-	return new Response(text, {
-		headers: {
-			"Access-Control-Allow-Origin": origin,
-			"Content-Type":
-				response.headers.get("Content-Type") ?? "application/json",
-		},
-	});
+	const headers: Record<string, string> = {
+		"Access-Control-Allow-Origin": origin,
+		"Content-Type": response.headers.get("Content-Type") ?? "application/json",
+	};
+	try {
+		const { jwks } = parseSignatureAgentCard({ jwks: JSON.parse(text) });
+		if (jwks !== undefined) {
+			headers["Access-Control-Expose-Headers"] = "X-Directory-Features";
+			headers["X-Directory-Features"] = JSON.stringify(
+				await inspectDirectory(parsed.toString(), response, text, jwks.keys)
+			);
+		}
+	} catch {
+		// Leave invalid JSON/JWKS payloads for the client validator to report.
+	}
+
+	return new Response(text, { headers });
 }
