@@ -17,6 +17,7 @@ harness = false
 
 [dependencies]
 ed25519-dalek = { workspace = true }
+ml-dsa = { workspace = true }
 indexmap = { workspace = true }
 regex = { workspace = true }
 sfv = { workspace = true }
