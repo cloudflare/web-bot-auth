@@ -16,15 +16,19 @@ import {
 	HTTP_MESSAGE_SIGNATURES_DIRECTORY,
 	SignatureAgentCard,
 	jwkToKeyID,
+	listSignatures,
 	type SignatureAgentEntry,
+	type WebBotJsonWebKey,
 	parseRegistry,
 	parseSignatureAgentCard,
 	sign,
 	verify,
 	type WebBotSigner,
+	type WebBotVerifier,
 } from "web-bot-auth";
 import { signerFromJWK, verifierFromJWK } from "web-bot-auth/crypto";
 import {
+	appendSignature,
 	component,
 	createSignature,
 	verifySignature as verifyMessageSignature,
@@ -36,14 +40,19 @@ import { parseDictionary } from "structured-headers";
 import { generateDebugHTML } from "./debug-html";
 import { invalidHTML, neutralHTML, validHTML } from "./index-html";
 import { proxyDirectoryRequest, readTextWithLimit } from "./proxy-directory";
-import jwk from "../../rfc9421-keys/ed25519.json" assert { type: "json" };
+import ed25519Jwk from "../../rfc9421-keys/ed25519.json" with { type: "json" };
+import mldsa44Jwk from "../../rfc9421-keys/mldsa44.json" with { type: "json" };
 
 const DIRECTORY_MEDIA_TYPE =
 	"application/http-message-signatures-directory+json";
 
+type DirectoryKey = WebBotJsonWebKey & {
+	readonly kid: string;
+	readonly nbf: number;
+};
+
 interface Directory {
-	readonly keys: readonly JsonWebKey[];
-	readonly purpose: string;
+	readonly keys: readonly DirectoryKey[];
 }
 
 function errorMessage(error: unknown): string {
@@ -54,17 +63,25 @@ function errorMessage(error: unknown): string {
 }
 
 async function getExampleDirectory(): Promise<Directory> {
-	const signer = await getSigner();
-	const key = {
-		kid: signer.keyid,
-		kty: jwk.kty,
-		crv: jwk.crv,
-		x: jwk.x,
-		nbf: new Date("2025-04-01").getTime(),
-	};
+	const [ed25519Signer, mldsa44Signer] = await getSigners();
+	const nbf = new Date("2025-04-01").getTime();
 	return {
-		keys: [key],
-		purpose: "rag",
+		keys: [
+			{
+				kid: ed25519Signer.keyid,
+				kty: ed25519Jwk.kty,
+				crv: ed25519Jwk.crv,
+				x: ed25519Jwk.x,
+				nbf,
+			},
+			{
+				kid: mldsa44Signer.keyid,
+				kty: mldsa44Jwk.kty,
+				alg: mldsa44Jwk.alg,
+				pub: mldsa44Jwk.pub,
+				nbf,
+			},
+		],
 	};
 }
 
@@ -105,14 +122,52 @@ function registryResponse(env: Env): Response {
 }
 
 async function getSigner(): Promise<WebBotSigner> {
-	return signerFromJWK(jwk);
+	return signerFromJWK(ed25519Jwk);
 }
 
-async function fetchResource(uri: string): Promise<Response> {
+async function getSigners(): Promise<readonly WebBotSigner[]> {
+	return Promise.all([signerFromJWK(ed25519Jwk), signerFromJWK(mldsa44Jwk)]);
+}
+
+async function serveExampleDirectory(request: Request): Promise<Response> {
+	const directory = await getExampleDirectory();
+	const response = new Response(JSON.stringify(directory), {
+		headers: {
+			"content-type": DIRECTORY_MEDIA_TYPE,
+		},
+	});
+	const signedHeaders = await signDirectoryResponse(
+		request,
+		response,
+		await getSigners()
+	);
+	response.headers.set("Signature", signedHeaders.signature);
+	response.headers.set("Signature-Input", signedHeaders.signatureInput);
+	return response;
+}
+
+export async function fetchSelfResource(
+	url: URL,
+	env: Env
+): Promise<Response | undefined> {
+	if (url.origin !== signatureAgentOrigin(env)) return undefined;
+	if (url.pathname === HTTP_MESSAGE_SIGNATURES_DIRECTORY) {
+		return serveExampleDirectory(new Request(url.href));
+	}
+	if (url.pathname === "/signature-agent-card") {
+		return Response.json(getSignatureAgentCard(env));
+	}
+	return new Response("Not Found", { status: 404 });
+}
+
+async function fetchResource(uri: string, env: Env): Promise<Response> {
 	const url = new URL(uri);
 	if (url.protocol !== "https:" || url.username || url.password || url.hash) {
 		throw new Error("discovery requires HTTPS without credentials or fragment");
 	}
+	// Avoid same-zone Worker loopback (HTTP 522 in production) when discovering our own origin.
+	const local = await fetchSelfResource(url, env);
+	if (local !== undefined) return local;
 	return fetch(uri, { redirect: "manual", signal: AbortSignal.timeout(5_000) });
 }
 
@@ -124,11 +179,183 @@ async function readResource(response: Response): Promise<string> {
 	return readTextWithLimit(response, 64_000);
 }
 
-async function fetchDirectory(entry: SignatureAgentEntry, keyid: string) {
+interface FeatureCheck {
+	readonly supported: boolean;
+	readonly reason?: string;
+}
+
+export interface DirectoryTrace {
+	readonly url: string;
+	readonly well_known: boolean;
+	readonly features: {
+		readonly media_type: FeatureCheck & { readonly value?: string };
+		readonly content_digest: FeatureCheck;
+		readonly proof_of_possession: FeatureCheck;
+		readonly kid_matches_thumbprint: FeatureCheck;
+	};
+	readonly keys: readonly {
+		readonly thumbprint?: string;
+		readonly algorithm?: string;
+		readonly kid?: string;
+		readonly kid_matches_thumbprint?: boolean;
+	}[];
+}
+
+export async function inspectDirectory(
+	targetUrl: string,
+	response: Response,
+	body: string,
+	keys: readonly WebBotJsonWebKey[],
+	keyid?: string
+): Promise<DirectoryTrace> {
+	const wellKnown =
+		new URL(targetUrl).pathname === HTTP_MESSAGE_SIGNATURES_DIRECTORY;
+	const rawMediaType = response.headers.get("content-type") ?? undefined;
+	const mediaType = rawMediaType?.split(";", 1)[0]?.trim().toLowerCase();
+	const mediaTypeSupported = mediaType === DIRECTORY_MEDIA_TYPE;
+
+	const verifiers = new Map<string, WebBotVerifier>();
+	const inspectedKeys: DirectoryTrace["keys"][number][] = [];
+	let kidMismatch = false;
+	for (const key of keys) {
+		const thumbprint = await jwkToKeyID(
+			key,
+			(data) => crypto.subtle.digest("SHA-256", data),
+			(hash) => base64Url(new Uint8Array(hash))
+		).catch(() => undefined);
+		const verifier = await verifierFromJWK(key).catch(() => undefined);
+		if (verifier !== undefined) verifiers.set(verifier.keyid, verifier);
+		const kid =
+			"kid" in key && typeof key.kid === "string" ? key.kid : undefined;
+		const matches =
+			kid !== undefined && thumbprint !== undefined
+				? kid === thumbprint
+				: undefined;
+		if (kid !== undefined && matches !== true) kidMismatch = true;
+		inspectedKeys.push({
+			thumbprint,
+			algorithm: verifier?.algorithm,
+			kid,
+			kid_matches_thumbprint: matches,
+		});
+	}
+
+	let contentDigest: FeatureCheck;
+	const rawDigest = response.headers.get("content-digest");
+	if (rawDigest === null || rawDigest.trim() === "") {
+		contentDigest = {
+			supported: false,
+			reason: "missing Content-Digest header",
+		};
+	} else {
+		try {
+			const advertised = parseDictionary(rawDigest).get("sha-256")?.[0];
+			const digest = await crypto.subtle.digest(
+				"SHA-256",
+				new TextEncoder().encode(body)
+			);
+			contentDigest =
+				advertised instanceof ArrayBuffer &&
+				base64(new Uint8Array(advertised)) === base64(new Uint8Array(digest))
+					? { supported: true }
+					: { supported: false, reason: "Content-Digest sha-256 mismatch" };
+		} catch (e) {
+			contentDigest = { supported: false, reason: errorMessage(e) };
+		}
+	}
+
+	let proof: FeatureCheck;
+	const rawSigInput = response.headers.get("signature-input");
+	if (rawSigInput === null || rawSigInput.trim() === "") {
+		proof = { supported: false, reason: "missing Signature-Input header" };
+	} else {
+		try {
+			const entries = [...parseDictionary(rawSigInput)].filter(
+				([, [, params]]) =>
+					params.get("tag") === "http-message-signatures-directory" &&
+					(keyid === undefined || params.get("keyid") === keyid)
+			);
+			if (entries.length === 0) {
+				proof = {
+					supported: false,
+					reason: "missing http-message-signatures-directory proof",
+				};
+			} else {
+				for (const [label, [, params]] of entries) {
+					const proofKeyId = params.get("keyid");
+					const verifier =
+						typeof proofKeyId === "string"
+							? verifiers.get(proofKeyId)
+							: undefined;
+					if (verifier === undefined) {
+						throw new Error(`unknown proof keyid ${String(proofKeyId)}`);
+					}
+					await verifyMessageSignature(
+						{
+							kind: "response",
+							status: response.status,
+							fields: fields(response.headers),
+							request: {
+								kind: "request",
+								method: "GET",
+								targetUri: targetUrl,
+								fields: [],
+							},
+						},
+						{
+							label,
+							policy: {
+								algorithms: [verifier.algorithm],
+								requiredComponents: [
+									component("@authority", { req: true }),
+									"content-digest",
+								],
+								requiredParameters: ["created", "expires", "keyid", "tag"],
+								validate: ({ parameters }) =>
+									parameters.tag === "http-message-signatures-directory",
+							},
+							resolveVerifier: () => verifier,
+						}
+					);
+				}
+				proof = { supported: true };
+			}
+		} catch (e) {
+			proof = { supported: false, reason: errorMessage(e) };
+		}
+	}
+
+	return {
+		url: targetUrl,
+		well_known: wellKnown,
+		features: {
+			media_type: {
+				supported: mediaTypeSupported,
+				value: rawMediaType,
+				...(mediaTypeSupported
+					? {}
+					: { reason: `expected ${DIRECTORY_MEDIA_TYPE}` }),
+			},
+			content_digest: contentDigest,
+			proof_of_possession: proof,
+			kid_matches_thumbprint: kidMismatch
+				? { supported: false, reason: "JWK kid does not match thumbprint" }
+				: { supported: true },
+		},
+		keys: inspectedKeys,
+	};
+}
+
+async function fetchDirectory(
+	entry: SignatureAgentEntry,
+	keyid: string,
+	env: Env,
+	onDirectory?: (trace: DirectoryTrace) => void
+) {
 	let uri = entry.uri;
 	if (entry.type === "cimd") {
 		const card = parseSignatureAgentCard(
-			JSON.parse(await readResource(await fetchResource(uri))),
+			JSON.parse(await readResource(await fetchResource(uri, env))),
 			uri
 		);
 		if (card.jwks !== undefined) return resolveVerifier(card.jwks, keyid);
@@ -141,12 +368,12 @@ async function fetchDirectory(entry: SignatureAgentEntry, keyid: string) {
 		target.pathname = HTTP_MESSAGE_SIGNATURES_DIRECTORY;
 		target.search = "";
 	}
-	let response = await fetchResource(target.href);
+	let response = await fetchResource(target.href, env);
 	// Only absence permits fallback; a present directory must pass validation.
 	if (inferDirectory && (response.status === 404 || response.status === 410)) {
 		await response.body?.cancel();
 		target.href = uri;
-		response = await fetchResource(uri);
+		response = await fetchResource(uri, env);
 	}
 	const body = await readResource(response);
 	const wellKnown = target.pathname === HTTP_MESSAGE_SIGNATURES_DIRECTORY;
@@ -162,80 +389,20 @@ async function fetchDirectory(entry: SignatureAgentEntry, keyid: string) {
 	}
 	const { jwks } = parseSignatureAgentCard({ jwks: JSON.parse(body) });
 	if (jwks === undefined) throw new Error("directory has no keys");
-	const verifier = await resolveVerifier(jwks, keyid, wellKnown);
-	if (wellKnown) {
-		const digest = await crypto.subtle.digest(
-			"SHA-256",
-			new TextEncoder().encode(body)
-		);
-		const advertised = parseDictionary(
-			response.headers.get("content-digest") ?? ""
-		).get("sha-256")?.[0];
-		if (
-			!(advertised instanceof ArrayBuffer) ||
-			base64(new Uint8Array(advertised)) !== base64(new Uint8Array(digest))
-		) {
-			throw new Error("directory Content-Digest mismatch");
-		}
-		const proof = [
-			...parseDictionary(response.headers.get("signature-input") ?? ""),
-		].find(
-			([, [, params]]) =>
-				params.get("keyid") === keyid &&
-				params.get("tag") === "http-message-signatures-directory"
-		);
-		if (proof === undefined)
-			throw new Error("directory lacks a possession proof");
-		await verifyMessageSignature(
-			{
-				kind: "response",
-				status: response.status,
-				fields: fields(response.headers),
-				request: {
-					kind: "request",
-					method: "GET",
-					targetUri: target.href,
-					fields: [],
-				},
-			},
-			{
-				label: proof[0],
-				policy: {
-					algorithms: [verifier.algorithm],
-					requiredComponents: [
-						component("@authority", { req: true }),
-						"content-digest",
-					],
-					requiredParameters: ["created", "expires", "keyid", "tag"],
-					validate: ({ parameters }) =>
-						parameters.tag === "http-message-signatures-directory",
-				},
-				resolveVerifier: () => verifier,
-			}
+	if (onDirectory !== undefined) {
+		onDirectory(
+			await inspectDirectory(target.href, response, body, jwks.keys, keyid)
 		);
 	}
-	return verifier;
+	return resolveVerifier(jwks, keyid);
 }
 
 async function resolveVerifier(
-	directory: Pick<Directory, "keys">,
-	keyid: string,
-	wellKnown = false
+	directory: { readonly keys: readonly WebBotJsonWebKey[] },
+	keyid: string
 ) {
 	if (directory.keys.length > 100)
 		throw new Error("directory contains too many keys");
-	if (wellKnown) {
-		for (const key of directory.keys) {
-			if (!("kid" in key)) continue;
-			const thumbprint = await jwkToKeyID(
-				key,
-				(data) => crypto.subtle.digest("SHA-256", data),
-				(hash) => base64Url(new Uint8Array(hash))
-			).catch(() => undefined);
-			if (key.kid !== thumbprint)
-				throw new Error("well-known JWK kid must match its thumbprint");
-		}
-	}
 	for (const key of directory.keys) {
 		try {
 			const verifier = await verifierFromJWK(key);
@@ -267,7 +434,7 @@ function base64Url(bytes: Uint8Array): string {
 async function signDirectoryResponse(
 	request: Request,
 	response: Response,
-	signer: WebBotSigner
+	signers: readonly WebBotSigner[]
 ) {
 	const digest = await crypto.subtle.digest(
 		"SHA-256",
@@ -290,18 +457,26 @@ async function signDirectoryResponse(
 		request: requestDescriptor,
 	};
 	const created = Math.floor(Date.now() / 1000);
-	return createSignature(responseDescriptor, {
-		label: "binding0",
-		signer,
-		components: [component("@authority", { req: true }), "content-digest"],
-		parameters: {
-			created,
-			expires: created + 300,
-			keyid: signer.keyid,
-			alg: signer.algorithm,
-			tag: "http-message-signatures-directory",
-		},
-	});
+	let headers = new Headers(response.headers);
+	for (const [index, signer] of signers.entries()) {
+		const signed = await createSignature(responseDescriptor, {
+			label: `binding${index}`,
+			signer,
+			components: [component("@authority", { req: true }), "content-digest"],
+			parameters: {
+				created,
+				expires: created + 300,
+				keyid: signer.keyid,
+				alg: signer.algorithm,
+				tag: "http-message-signatures-directory",
+			},
+		});
+		headers = appendSignature(headers, signed);
+	}
+	return {
+		signature: headers.get("signature") ?? "",
+		signatureInput: headers.get("signature-input") ?? "",
+	};
 }
 
 const SignatureValidationStatus = {
@@ -312,32 +487,81 @@ const SignatureValidationStatus = {
 type SignatureValidationStatus = string;
 
 async function verifySignature(
-	request: Request
+	request: Request,
+	env: Env
 ): Promise<SignatureValidationStatus> {
 	if (request.headers.get("Signature") === null) {
 		return SignatureValidationStatus.NEUTRAL;
 	}
 
+	let verified: { readonly label: string; readonly algorithm: string };
 	try {
-		await verify(request, {
+		verified = await verify(request, {
 			async resolver(candidate) {
 				const entry = candidate.signatureAgent;
 				return entry === undefined
 					? resolveVerifier(await getExampleDirectory(), candidate.keyid)
-					: fetchDirectory(entry, candidate.keyid);
+					: fetchDirectory(entry, candidate.keyid, env);
 			},
 		});
 	} catch (e) {
 		return SignatureValidationStatus.INVALID(errorMessage(e));
 	}
 
-	console.log("Signature verified successfully");
+	console.log(
+		`Signature verified successfully (${verified.label}:${verified.algorithm})`
+	);
 	const signatureAgent = request.headers.get("Signature-Agent");
 	if (signatureAgent !== null) {
 		console.log(`Signature-Agent: "${signatureAgent}"`);
 	}
 
 	return SignatureValidationStatus.VALID;
+}
+
+async function debugVerify(request: Request, env: Env): Promise<Response> {
+	if (request.headers.get("Signature") === null) {
+		return Response.json({ status: "neutral", request: { signatures: [] } });
+	}
+	let signatures: ReturnType<typeof listSignatures> = [];
+	try {
+		signatures = listSignatures(request);
+	} catch {
+		signatures = [];
+	}
+	let directory: DirectoryTrace | undefined;
+	try {
+		const verified = await verify(request, {
+			async resolver(candidate) {
+				const entry = candidate.signatureAgent;
+				return entry === undefined
+					? resolveVerifier(await getExampleDirectory(), candidate.keyid)
+					: fetchDirectory(entry, candidate.keyid, env, (trace) => {
+							directory = trace;
+						});
+			},
+		});
+		return Response.json({
+			status: "valid",
+			request: {
+				label: verified.label,
+				algorithm: verified.algorithm,
+				keyid: verified.keyid,
+				...(verified.signatureAgent !== undefined
+					? { signature_agent: verified.signatureAgent }
+					: {}),
+				signatures,
+			},
+			...(directory !== undefined ? { directory } : {}),
+		});
+	} catch (e) {
+		return Response.json({
+			status: "invalid",
+			error: errorMessage(e),
+			request: { signatures },
+			...(directory !== undefined ? { directory } : {}),
+		});
+	}
 }
 
 export default {
@@ -352,8 +576,12 @@ export default {
 		}
 
 		if (url.pathname.startsWith("/v0/api/verify")) {
-			const status = await verifySignature(request);
+			const status = await verifySignature(request, env);
 			return new Response(status);
+		}
+
+		if (url.pathname.startsWith("/v0/api/debug")) {
+			return debugVerify(request, env);
 		}
 
 		if (url.pathname === "/v0/api/proxy-directory") {
@@ -361,21 +589,7 @@ export default {
 		}
 
 		if (url.pathname.startsWith(HTTP_MESSAGE_SIGNATURES_DIRECTORY)) {
-			const directory = await getExampleDirectory();
-			const response = new Response(JSON.stringify(directory), {
-				headers: {
-					"content-type": DIRECTORY_MEDIA_TYPE,
-				},
-			});
-
-			const signedHeaders = await signDirectoryResponse(
-				request,
-				response,
-				await getSigner()
-			);
-			response.headers.set("Signature", signedHeaders.signature);
-			response.headers.set("Signature-Input", signedHeaders.signatureInput);
-			return response;
+			return serveExampleDirectory(request);
 		}
 
 		if (url.pathname === "/signature-agent-card") {
@@ -390,7 +604,7 @@ export default {
 			return env.ASSETS.fetch(request);
 		}
 
-		const status = await verifySignature(request);
+		const status = await verifySignature(request, env);
 		switch (status) {
 			case SignatureValidationStatus.NEUTRAL:
 				return new Response(neutralHTML, {

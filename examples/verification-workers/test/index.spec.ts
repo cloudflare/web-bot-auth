@@ -20,10 +20,12 @@ import {
 	SELF,
 } from "cloudflare:test";
 import { afterEach, describe, it, expect, vi } from "vitest";
+import { appendSignature } from "http-message-sig";
 import { sign } from "web-bot-auth";
 import { signerFromJWK, verifierFromJWK } from "web-bot-auth/crypto";
 import worker from "../src/index";
 import jwk from "../../rfc9421-keys/ed25519.json" with { type: "json" };
+import mldsa44Jwk from "../../rfc9421-keys/mldsa44.json" with { type: "json" };
 import draftVectors from "./draft-ietf-webbotauth-httpsig-protocol-01.json" with { type: "json" };
 
 // For now, you'll need to do something like this to get a correctly-typed
@@ -32,6 +34,7 @@ const IncomingRequest = Request<unknown, IncomingRequestCfProperties>;
 
 const sampleURL = "https://example.com";
 const signatureAgentOrigin = new URL(env.SIGNATURE_AGENT).origin;
+const remoteAgentOrigin = "https://agent.example";
 const proxyURL = `${sampleURL}/v0/api/proxy-directory`;
 const directoryURL = `${sampleURL}/.well-known/http-message-signatures-directory`;
 const turnstileVerifyURL =
@@ -200,31 +203,44 @@ describe("/.well-known/http-message-signatures-directory endpoint", () => {
 		);
 		expect(response.headers.get("Signature")).toBeTruthy();
 		expect(response.headers.get("Signature-Input")).toBeTruthy();
-		expect(await response.json()).toMatchObject({ purpose: "rag" });
+		const body = await response.json<{
+			keys: { kty: string; alg?: string; crv?: string }[];
+		}>();
+		expect("purpose" in body).toBe(false);
+		expect(body.keys).toHaveLength(2);
+		expect(body.keys.map((key) => key.kty)).toEqual(["OKP", "AKP"]);
+		expect(response.headers.get("Signature-Input")).toContain('alg="ed25519"');
+		expect(response.headers.get("Signature-Input")).toContain(
+			'alg="ml-dsa-44"'
+		);
 	});
 });
 
 describe("/v0/api/verify endpoint", () => {
-	it.each(["origin", "legacy", "directory", "cimd", "invalid proof"])(
+	it.each(["origin", "legacy", "directory", "cimd", "missing proof"])(
 		"validates %s discovery",
 		async (kind) => {
-			const uri = `${signatureAgentOrigin}/.well-known/http-message-signatures-directory`;
+			const uri = `${remoteAgentOrigin}/.well-known/http-message-signatures-directory`;
 			const directory = await worker.fetch(
 				new IncomingRequest(uri),
 				env,
 				createExecutionContext()
 			);
-			if (kind === "invalid proof") directory.headers.delete("Signature");
+			if (kind === "missing proof") {
+				directory.headers.delete("Content-Digest");
+				directory.headers.delete("Signature");
+				directory.headers.delete("Signature-Input");
+			}
 			const fetch = vi.fn(async () => directory.clone());
 			if (kind === "cimd")
 				fetch.mockResolvedValueOnce(
-					Response.json({ client_id: signatureAgentOrigin, jwks_uri: uri })
+					Response.json({ client_id: remoteAgentOrigin, jwks_uri: uri })
 				);
 			vi.stubGlobal("fetch", fetch);
 			const agent =
 				kind === "legacy"
-					? `"${signatureAgentOrigin}"`
-					: `sig1="${kind === "directory" ? uri : signatureAgentOrigin}"${kind === "cimd" ? ";type=cimd" : ""}`;
+					? `"${remoteAgentOrigin}"`
+					: `sig1="${kind === "directory" ? uri : remoteAgentOrigin}"${kind === "cimd" ? ";type=cimd" : ""}`;
 			const request = new IncomingRequest(`${sampleURL}/v0/api/verify`, {
 				headers: { "Signature-Agent": agent },
 			});
@@ -239,9 +255,7 @@ describe("/v0/api/verify endpoint", () => {
 				env,
 				createExecutionContext()
 			);
-			expect((await response.text()).split(":")[0]).toBe(
-				kind === "invalid proof" ? "invalid" : "valid"
-			);
+			expect(await response.text()).toBe("valid");
 			expect(fetch).toHaveBeenCalledTimes(kind === "cimd" ? 2 : 1);
 			expect(fetch).toHaveBeenLastCalledWith(
 				uri,
@@ -250,11 +264,36 @@ describe("/v0/api/verify endpoint", () => {
 		}
 	);
 
+	it("resolves self-origin Signature-Agent without a network fetch", async () => {
+		const fetch = vi.fn(() => {
+			throw new Error("unexpected network fetch");
+		});
+		vi.stubGlobal("fetch", fetch);
+		const signer = await signerFromJWK(jwk);
+		for (const agent of [
+			`sig1="${signatureAgentOrigin}"`,
+			`"${signatureAgentOrigin}"`,
+		]) {
+			const req = new IncomingRequest(`${sampleURL}/v0/api/verify`, {
+				headers: { "Signature-Agent": agent },
+			});
+			const fields = await sign(req, {
+				expires: new Date(Date.now() + 300_000),
+				signer,
+			});
+			req.headers.set("Signature", fields.signature);
+			req.headers.set("Signature-Input", fields.signatureInput);
+			const res = await worker.fetch(req, env, createExecutionContext());
+			expect(await res.text()).toBe("valid");
+		}
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
 	it.each([
-		[signatureAgentOrigin, 404, "valid", 2],
-		[signatureAgentOrigin, 200, "invalid", 1],
-		[signatureAgentOrigin, 503, "invalid", 1],
-		[`${signatureAgentOrigin}/jwks.json`, 200, "valid", 1],
+		[remoteAgentOrigin, 404, "valid", 2],
+		[remoteAgentOrigin, 200, "invalid", 1],
+		[remoteAgentOrigin, 503, "invalid", 1],
+		[`${remoteAgentOrigin}/jwks.json`, 200, "valid", 1],
 	])("resolves %s with HTTP %s", async (uri, status, expected, calls) => {
 		const request = new IncomingRequest(`${sampleURL}/v0/api/verify`, {
 			headers: {
@@ -316,36 +355,155 @@ describe("/v0/api/verify endpoint", () => {
 		);
 	});
 
-	it("rejects a well-known JWK whose kid is not its thumbprint", async () => {
-		const uri = `${signatureAgentOrigin}/.well-known/http-message-signatures-directory`;
-		const request = new IncomingRequest(`${sampleURL}/v0/api/verify`, {
-			headers: { "Signature-Agent": `sig1="${uri}"` },
-		});
-		const fields = await sign(request, {
-			expires: new Date(Date.now() + 300_000),
-			signer: await signerFromJWK(jwk),
-		});
-		request.headers.set("Signature", fields.signature);
-		request.headers.set("Signature-Input", fields.signatureInput);
+	it("accepts relaxed well-known directories and traces features in /v0/api/debug", async () => {
+		const uri = `${remoteAgentOrigin}/.well-known/http-message-signatures-directory`;
+		const signFor = async (path: string) => {
+			const req = new IncomingRequest(`${sampleURL}${path}`, {
+				headers: { "Signature-Agent": `sig1="${uri}"` },
+			});
+			const fields = await sign(req, {
+				expires: new Date(Date.now() + 300_000),
+				signer: await signerFromJWK(jwk),
+			});
+			req.headers.set("Signature", fields.signature);
+			req.headers.set("Signature-Input", fields.signatureInput);
+			return req;
+		};
+
+		const relaxed = Response.json(
+			{ keys: [{ ...jwk, d: undefined, kid: "other" }] },
+			{
+				headers: {
+					"content-type": "application/http-message-signatures-directory+json",
+				},
+			}
+		);
 		vi.stubGlobal(
 			"fetch",
-			vi.fn(async () =>
-				Response.json(
-					{ keys: [{ ...jwk, d: undefined, kid: "other" }] },
-					{
-						headers: {
-							"content-type":
-								"application/http-message-signatures-directory+json",
-						},
-					}
-				)
-			)
+			vi.fn(async () => relaxed.clone())
 		);
 
-		const response = await worker.fetch(request, env, createExecutionContext());
-		expect(await response.text()).toContain(
-			"well-known JWK kid must match its thumbprint"
+		const verifyRes = await worker.fetch(
+			await signFor("/v0/api/verify"),
+			env,
+			createExecutionContext()
 		);
+		expect(await verifyRes.text()).toBe("valid");
+
+		const relaxedDebug = await (
+			await worker.fetch(
+				await signFor("/v0/api/debug"),
+				env,
+				createExecutionContext()
+			)
+		).json<{
+			status: string;
+			directory: {
+				features: Record<string, { supported: boolean; reason?: string }>;
+			};
+		}>();
+		expect(relaxedDebug.status).toBe("valid");
+		expect(relaxedDebug.directory.features.media_type.supported).toBe(true);
+		expect(relaxedDebug.directory.features.content_digest.supported).toBe(
+			false
+		);
+		expect(relaxedDebug.directory.features.proof_of_possession.supported).toBe(
+			false
+		);
+		expect(
+			relaxedDebug.directory.features.kid_matches_thumbprint.supported
+		).toBe(false);
+
+		const fullDir = await worker.fetch(
+			new IncomingRequest(uri),
+			env,
+			createExecutionContext()
+		);
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => fullDir.clone())
+		);
+		const fullDebug = await (
+			await worker.fetch(
+				await signFor("/v0/api/debug"),
+				env,
+				createExecutionContext()
+			)
+		).json<{
+			status: string;
+			directory: {
+				features: Record<string, { supported: boolean }>;
+			};
+		}>();
+		expect(fullDebug.status).toBe("valid");
+		expect(
+			Object.values(fullDebug.directory.features).every((f) => f.supported)
+		).toBe(true);
+	});
+
+	it("verifies ML-DSA-44 and prefers it over Ed25519 without fallback", async () => {
+		const directory = await worker.fetch(
+			new IncomingRequest(
+				`${remoteAgentOrigin}/.well-known/http-message-signatures-directory`
+			),
+			env,
+			createExecutionContext()
+		);
+		const fetch = vi.fn(async () => directory.clone());
+		vi.stubGlobal("fetch", fetch);
+		const verifyWith = (headers: Headers) =>
+			worker
+				.fetch(
+					new IncomingRequest(`${sampleURL}/v0/api/verify`, { headers }),
+					env,
+					createExecutionContext()
+				)
+				.then((r) => r.text());
+		const flip = (sig: string, label: string) =>
+			sig.replace(
+				new RegExp(`${label}=:([A-Za-z0-9+/])`),
+				(_, ch: string) => `${label}=:${ch === "A" ? "B" : "A"}`
+			);
+		const expires = new Date(Date.now() + 300_000);
+		const [edSigner, pqSigner] = await Promise.all([
+			signerFromJWK(jwk),
+			signerFromJWK(mldsa44Jwk),
+		]);
+
+		const pqReq = new IncomingRequest(`${sampleURL}/v0/api/verify`, {
+			headers: { "Signature-Agent": `sig1="${remoteAgentOrigin}"` },
+		});
+		expect(
+			await verifyWith(
+				appendSignature(
+					pqReq.headers,
+					await sign(pqReq, { expires, signer: pqSigner })
+				)
+			)
+		).toBe("valid");
+
+		const dualReq = new IncomingRequest(`${sampleURL}/v0/api/verify`, {
+			headers: {
+				"Signature-Agent": `sig1="${remoteAgentOrigin}", sig2="${remoteAgentOrigin}"`,
+			},
+		});
+		const headers = appendSignature(
+			appendSignature(
+				dualReq.headers,
+				await sign(dualReq, { label: "sig1", expires, signer: edSigner })
+			),
+			await sign(dualReq, { label: "sig2", expires, signer: pqSigner })
+		);
+		expect(await verifyWith(headers)).toBe("valid");
+		expect(fetch).toHaveBeenCalledTimes(2);
+
+		const badEd = new Headers(headers);
+		badEd.set("Signature", flip(headers.get("Signature") ?? "", "sig1"));
+		expect(await verifyWith(badEd)).toBe("valid");
+
+		const badPq = new Headers(headers);
+		badPq.set("Signature", flip(headers.get("Signature") ?? "", "sig2"));
+		expect(await verifyWith(badPq)).toContain("invalid:");
 	});
 });
 
@@ -568,6 +726,9 @@ describe("/v0/api/proxy-directory endpoint", () => {
 			sampleURL
 		);
 		expect(response.headers.get("Content-Type")).toEqual("text/plain");
+		expect(response.headers.get("X-Directory-Features")).toContain(
+			'"content_digest":{"supported":false'
+		);
 		expect(await response.json()).toEqual(directory);
 	});
 });

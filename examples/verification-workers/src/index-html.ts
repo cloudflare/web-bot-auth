@@ -227,7 +227,7 @@ const generateHTML = (status?: boolean) => `<!DOCTYPE html>
       It accepts the dictionary form of the Signature-Agent header, and the legacy string form for migration.
     </p>
     <p>
-      This website checks for an Ed25519 signature on incoming request. They should be signed by a test public key defined in <a href="https://datatracker.ietf.org/doc/html/rfc9421#name-example-ed25519-test-key">Appendix B.1.4 of RFC 9421</a>.
+      This website checks for an ML-DSA-44 or Ed25519 signature on incoming requests (preferring ML-DSA-44 when both are present). They should be signed by the test public keys defined in <a href="https://datatracker.ietf.org/doc/html/rfc9421#name-example-ed25519-test-key">Appendix B.1.4 of RFC 9421</a> and <a href="https://www.rfc-editor.org/rfc/rfc9881#appendix-C.1.1">Appendix C.1.1 of RFC 9881</a>.
     </p>
 
     <h2>Why do platforms and websites need this?</h2>
@@ -250,10 +250,17 @@ const generateHTML = (status?: boolean) => `<!DOCTYPE html>
       <pre>{
   "keys": [
     {
-      "kid":"poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U",
-      "kty":"OKP",
-      "crv":"Ed25519",
-      "x":"JrQLj5P_89iXES9-vFgrIy29clF9CC_oPPsw3c5D0bs",
+      "kid": "poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U",
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "JrQLj5P_89iXES9-vFgrIy29clF9CC_oPPsw3c5D0bs",
+      "nbf": 1743465600000
+    },
+    {
+      "kid": "XqS8KAWB0Sc42bmWeKxan98eQKcHS4DVOHGc_kr_68E",
+      "kty": "AKP",
+      "alg": "ML-DSA-44",
+      "pub": "17K0clSq4NtF55MNSpjSyX2PE5fReJ2voXAksxbp...",
       "nbf": 1743465600000
     }
   ]
@@ -272,7 +279,6 @@ const generateHTML = (status?: boolean) => `<!DOCTYPE html>
           <li><strong>...jwk</strong>: JWK public cryptographic material</li>
           </ul>
         </li>
-        <li><strong>purpose</strong>: represents what a signature means. Examples could be the draft for <a href="https://github.com/martinthomson/sup-ai">Short usage preference proposed</a>.</li>
       </ul>
     </p>
 

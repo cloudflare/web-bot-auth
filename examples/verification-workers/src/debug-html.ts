@@ -391,20 +391,26 @@ export const generateDebugHTML = (turnstileSiteKey: string) => `<!DOCTYPE html>
       let imported = 0;
 
       for (const [index, key] of directory.keys.entries()) {
-        if (key.kty !== "OKP" || key.crv !== "Ed25519") {
-          warnings.push("keys[" + index + "] is not an Ed25519 OKP key");
+        const algo =
+          key.kty === "OKP" && key.crv === "Ed25519"
+            ? { name: "Ed25519" }
+            : key.kty === "AKP" && key.alg === "ML-DSA-44"
+              ? { name: "ML-DSA-44" }
+              : undefined;
+        if (algo === undefined) {
+          warnings.push("keys[" + index + "] is not an Ed25519 or ML-DSA-44 key");
           continue;
         }
         try {
-          await crypto.subtle.importKey("jwk", key, { name: "Ed25519" }, true, ["verify"]);
+          await crypto.subtle.importKey("jwk", key, algo, true, ["verify"]);
           imported += 1;
         } catch {
-          errors.push("keys[" + index + "] could not be imported as Ed25519");
+          warnings.push("keys[" + index + "] could not be imported as " + algo.name + " in this browser");
         }
       }
 
-      if (imported === 0) {
-        errors.push("Directory does not contain an importable Ed25519 key");
+      if (imported === 0 && warnings.length === 0) {
+        errors.push("Directory does not contain an importable key");
       }
 
       return { errors, warnings };
@@ -472,6 +478,8 @@ export const generateDebugHTML = (turnstileSiteKey: string) => `<!DOCTYPE html>
 
     const jwkThumbprintInput = (jwk) => {
       switch (jwk.kty) {
+        case "AKP":
+          return { alg: jwk.alg, kty: jwk.kty, pub: jwk.pub };
         case "EC":
           return { crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y };
         case "OKP":
@@ -699,6 +707,7 @@ export const generateDebugHTML = (turnstileSiteKey: string) => `<!DOCTYPE html>
         const response = await fetch("/v0/api/proxy-directory", { method: "POST", body: data });
         const errors = [];
         const warnings = [];
+        const features = [];
         let directory;
 
         if (!response.ok) {
@@ -709,6 +718,18 @@ export const generateDebugHTML = (turnstileSiteKey: string) => `<!DOCTYPE html>
           const mediaType = contentType ? contentType.split(";", 1)[0].trim().toLowerCase() : "";
           if (mediaType !== "application/http-message-signatures-directory+json" && mediaType !== "application/json") {
             warnings.push("Directory returned unexpected Content-Type " + (contentType || "none"));
+          }
+
+          const rawTrace = response.headers.get("X-Directory-Features");
+          if (rawTrace) {
+            try {
+              const trace = JSON.parse(rawTrace);
+              for (const [name, check] of Object.entries(trace.features || {})) {
+                features.push(name + ": " + (check.supported ? "supported" : "not supported (" + (check.reason || "failed") + ")"));
+              }
+            } catch {
+              // ignore malformed trace header
+            }
           }
 
           directory = await response.json();
@@ -731,6 +752,7 @@ export const generateDebugHTML = (turnstileSiteKey: string) => `<!DOCTYPE html>
         } else {
           appendMessages("Directory check failed", errors);
         }
+        appendMessages("Directory features", features);
         appendMessages("Warnings", warnings);
         if (typeof directory !== "undefined") {
           appendDirectory(directory);
