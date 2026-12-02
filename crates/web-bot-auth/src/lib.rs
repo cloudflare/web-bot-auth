@@ -32,8 +32,12 @@ use components::{CoveredComponent, HTTPField, HTTPFieldParameters};
 use keyring::{Algorithm, KeyRing};
 use message_signatures::{
     MessageVerifier, ParsedLabel, SecurityAdvisory, SignatureTiming, SignedMessage,
+    parse_signature_dictionaries,
 };
 use registry::{SignatureAgentDiscoveryType, parse_signature_agent_headers};
+
+/// Default algorithm precedence for [`WebBotAuthVerifier::parse`].
+pub const DEFAULT_ALGORITHMS: &[Algorithm] = &[Algorithm::MlDsa44, Algorithm::Ed25519];
 
 /// Errors that may be thrown by this module.
 #[derive(Debug)]
@@ -155,6 +159,7 @@ pub struct WebBotAuthVerifier {
     message_verifier: MessageVerifier,
     /// List of valid `Signature-Agent` headers to try, if present.
     parsed_directories: Vec<SignatureAgentLink>,
+    allowed_algorithms: Option<Vec<Algorithm>>,
 }
 
 /// The outcome of [`WebBotAuthVerifier::verify_ignore_expiry`]: cryptographic
@@ -224,120 +229,273 @@ fn check_nested_coverage(
     Ok(())
 }
 
+fn is_wba_tagged(innerlist: &sfv::InnerList) -> bool {
+    innerlist
+        .params
+        .get("tag")
+        .and_then(|tag| tag.as_string())
+        .is_some_and(|tag| tag.as_str() == "web-bot-auth")
+}
+
+fn validate_wba_innerlist(
+    inputs: &sfv::Dictionary,
+    innerlist: &sfv::InnerList,
+    has_signature_agents: bool,
+) -> Result<(), ImplementationError> {
+    if !innerlist.params.contains_key("keyid")
+        || !innerlist.params.contains_key("expires")
+        || !innerlist.params.contains_key("created")
+    {
+        return Err(ImplementationError::ParsingError(
+            "Web Bot Auth signature requires keyid, tag, created, and expires parameters".into(),
+        ));
+    }
+    let covers_target = innerlist
+        .items
+        .iter()
+        .any(|item| *item == sfv::Item::new(sfv::StringRef::constant("@authority")))
+        || innerlist
+            .items
+            .iter()
+            .any(|item| *item == sfv::Item::new(sfv::StringRef::constant("@target-uri")));
+    if !covers_target {
+        return Err(ImplementationError::ParsingError(
+            "Web Bot Auth signature must cover @authority or @target-uri".into(),
+        ));
+    }
+    if has_signature_agents {
+        let covers_agent = innerlist.items.iter().any(|item| {
+            item.bare_item
+                .as_string()
+                .is_some_and(|i| i == sfv::StringRef::constant("signature-agent"))
+                && item
+                    .params
+                    .iter()
+                    .all(|(key, value)| key.as_str() == "key" && value.as_string().is_some())
+        });
+        if !covers_agent {
+            return Err(ImplementationError::ParsingError(
+                "Web Bot Auth signature must cover `Signature-Agent`".into(),
+            ));
+        }
+    }
+    check_nested_coverage(inputs, innerlist)
+}
+
+fn resolve_signature_agents(
+    signature_agents: &[String],
+    message_verifier: &MessageVerifier,
+) -> Result<Vec<SignatureAgentLink>, ImplementationError> {
+    let parse_link =
+        |link_str: &str, discovery_type: &Option<SignatureAgentDiscoveryType>, legacy| {
+            if *discovery_type == Some(SignatureAgentDiscoveryType::Cimd) {
+                return Some(SignatureAgentLink::Cimd(link_str.into()));
+            }
+            let url = url::Url::parse(link_str).ok()?;
+            Some(if url.path() != "/" {
+                SignatureAgentLink::JwksUri(link_str.into())
+            } else if legacy {
+                SignatureAgentLink::LegacyDirectory(link_str.into())
+            } else {
+                SignatureAgentLink::Directory(link_str.into())
+            })
+        };
+
+    let header = parse_signature_agent_headers(signature_agents).map_err(|error| {
+        ImplementationError::ParsingError(format!("Failed to parse `Signature-Agent`: {error}"))
+    })?;
+    let legacy = matches!(header, registry::SignatureAgentHeader::Legacy { .. });
+    let mut bare_agent = false;
+    let mut keys = Vec::new();
+    for component in message_verifier.parsed.base.components.keys() {
+        if let CoveredComponent::HTTP(HTTPField { name, parameters }) = component
+            && name == "signature-agent"
+        {
+            match parameters.0.as_slice() {
+                [] => bare_agent = true,
+                [HTTPFieldParameters::Key(key)] => keys.push(key),
+                _ => {}
+            }
+        }
+    }
+    let signature_agent_key = match keys.as_slice() {
+        _ if legacy && bare_agent => None,
+        [] => None,
+        // A proxy may have relabeled the signature, not the signed member.
+        [key] => Some(*key),
+        _ => Some(
+            keys.into_iter()
+                .find(|key| key.as_str() == message_verifier.parsed.label.as_str())
+                .ok_or_else(|| {
+                    ImplementationError::ParsingError(
+                        "Signature must cover its own `Signature-Agent` member".into(),
+                    )
+                })?,
+        ),
+    };
+    let mut parsed_directories = Vec::new();
+    for entry in header {
+        if signature_agent_key.is_none_or(|key| entry.label == *key)
+            && let Some(link) = parse_link(&entry.uri, &entry.discovery_type, legacy)
+        {
+            parsed_directories.push(link);
+        }
+    }
+    if !signature_agents.is_empty() && parsed_directories.is_empty() {
+        return Err(ImplementationError::ParsingError(
+            "Signed `Signature-Agent` resolved to no supported discovery URIs".into(),
+        ));
+    }
+    Ok(parsed_directories)
+}
+
 impl WebBotAuthVerifier {
-    /// Parse a message into a structure that is ready for verification against an
-    /// external key with a suitable algorithm. If `alg` is not set, a default will
-    /// be chosen from the `alg` parameter.
-    ///
-    /// # Errors
-    ///
-    /// Returns `ImplementationErrors` relevant to verifying and parsing.
+    /// Parse a message using [`DEFAULT_ALGORITHMS`] precedence.
     pub fn parse(message: &impl SignedMessage) -> Result<Self, ImplementationError> {
+        Self::parse_with_algorithms(message, DEFAULT_ALGORITHMS)
+    }
+
+    /// Parse the highest-precedence `tag="web-bot-auth"` signature matching `algorithms`.
+    pub fn parse_with_algorithms(
+        message: &impl SignedMessage,
+        algorithms: &[Algorithm],
+    ) -> Result<Self, ImplementationError> {
+        if algorithms.is_empty() {
+            return Err(ImplementationError::ParsingError(
+                "allowed algorithms list must not be empty".into(),
+            ));
+        }
         let signature_agents = message.lookup_component(&CoveredComponent::HTTP(HTTPField {
             name: "signature-agent".to_string(),
             parameters: components::HTTPFieldParametersSet(vec![]),
         }));
+        let (signature_input, mut signature_header) = parse_signature_dictionaries(message)?;
 
-        let message_verifier = MessageVerifier::parse_with_input_check(
-            message,
-            |(_, innerlist)| {
-                innerlist.params.contains_key("keyid")
-                    && innerlist.params.contains_key("tag")
-                    && innerlist.params.contains_key("expires")
-                    && innerlist.params.contains_key("created")
-                    && innerlist
-                        .params
-                        .get("tag")
-                        .and_then(|tag| tag.as_string())
-                        .is_some_and(|tag| tag.as_str() == "web-bot-auth")
-                    && (innerlist.items.iter().any(|item| {
-                        *item == sfv::Item::new(sfv::StringRef::constant("@authority"))
-                    }) || innerlist.items.iter().any(|item| {
-                        *item == sfv::Item::new(sfv::StringRef::constant("@target-uri"))
-                    }))
-                    && (if !signature_agents.is_empty() {
-                        innerlist.items.iter().any(|item| {
-                            item.bare_item
-                                .as_string()
-                                .is_some_and(|i| i == sfv::StringRef::constant("signature-agent"))
-                                && item.params.iter().all(|(key, value)| {
-                                    key.as_str() == "key" && value.as_string().is_some()
-                                })
-                        })
-                    } else {
-                        true
-                    })
-            },
-            check_nested_coverage,
-        )?;
+        let mut wba_count = 0usize;
+        let mut excluded_known: Option<Algorithm> = None;
+        let mut candidates: Vec<(sfv::Key, sfv::InnerList, Option<usize>)> = Vec::new();
 
-        let parse_link =
-            |link_str: &str, discovery_type: &Option<SignatureAgentDiscoveryType>, legacy| {
-                if *discovery_type == Some(SignatureAgentDiscoveryType::Cimd) {
-                    return Some(SignatureAgentLink::Cimd(link_str.into()));
-                }
-                let url = url::Url::parse(link_str).ok()?;
-                Some(if url.path() != "/" {
-                    SignatureAgentLink::JwksUri(link_str.into())
-                } else if legacy {
-                    SignatureAgentLink::LegacyDirectory(link_str.into())
-                } else {
-                    SignatureAgentLink::Directory(link_str.into())
-                })
+        for (label, listentry) in &signature_input {
+            let sfv::ListEntry::InnerList(innerlist) = listentry else {
+                continue;
             };
-
-        let header = parse_signature_agent_headers(&signature_agents).map_err(|error| {
-            ImplementationError::ParsingError(format!("Failed to parse `Signature-Agent`: {error}"))
-        })?;
-        let legacy = matches!(header, registry::SignatureAgentHeader::Legacy { .. });
-        let mut bare_agent = false;
-        let mut keys = Vec::new();
-        for component in message_verifier.parsed.base.components.keys() {
-            if let CoveredComponent::HTTP(HTTPField { name, parameters }) = component
-                && name == "signature-agent"
-            {
-                match parameters.0.as_slice() {
-                    [] => bare_agent = true,
-                    [HTTPFieldParameters::Key(key)] => keys.push(key),
-                    _ => {}
+            if !is_wba_tagged(innerlist) {
+                continue;
+            }
+            wba_count += 1;
+            match innerlist.params.get("alg") {
+                None => candidates.push((label.clone(), innerlist.clone(), None)),
+                Some(bare) => {
+                    let alg_str = bare.as_string().ok_or_else(|| {
+                        ImplementationError::ParsingError("`alg` parameter must be a string".into())
+                    })?;
+                    let parsed_alg = Algorithm::from_alg(alg_str.as_str());
+                    if let Some(alg) = parsed_alg
+                        && let Some(rank) = algorithms.iter().position(|allowed| *allowed == alg)
+                    {
+                        candidates.push((label.clone(), innerlist.clone(), Some(rank)));
+                    } else if let Some(alg) = parsed_alg {
+                        excluded_known = Some(alg);
+                    }
                 }
             }
         }
-        let signature_agent_key = match keys.as_slice() {
-            _ if legacy && bare_agent => None,
-            [] => None,
-            // A proxy may have relabeled the signature, not the signed member.
-            [key] => Some(*key),
-            _ => Some(
-                keys.into_iter()
-                    .find(|key| key.as_str() == message_verifier.parsed.label.as_str())
-                    .ok_or_else(|| {
-                        ImplementationError::ParsingError(
-                            "Signature must cover its own `Signature-Agent` member".into(),
-                        )
-                    })?,
-            ),
-        };
-        let mut parsed_directories = Vec::new();
-        for entry in header {
-            if signature_agent_key.is_none_or(|key| entry.label == *key)
-                && let Some(link) = parse_link(&entry.uri, &entry.discovery_type, legacy)
-            {
-                parsed_directories.push(link);
-            }
-        }
-        if !signature_agents.is_empty() && parsed_directories.is_empty() {
+
+        if wba_count == 0 {
             return Err(ImplementationError::ParsingError(
-                "Signed `Signature-Agent` resolved to no supported discovery URIs".into(),
+                "No matching label and signature base found".into(),
+            ));
+        }
+        if candidates.is_empty() {
+            if wba_count == 1
+                && let Some(alg) = excluded_known
+            {
+                return Err(ImplementationError::UnsupportedAlgorithm(alg));
+            }
+            return Err(ImplementationError::ParsingError(
+                "No signature matches allowed algorithms".into(),
             ));
         }
 
-        let web_bot_auth_verifier = Self {
-            message_verifier,
-            parsed_directories,
+        let (label, innerlist) = if candidates.len() == 1 {
+            let (label, innerlist, _) = candidates.remove(0);
+            (label, innerlist)
+        } else {
+            if candidates.iter().any(|(_, _, rank)| rank.is_none()) {
+                return Err(ImplementationError::ParsingError(
+                    "Ambiguous signatures: multiple web-bot-auth signatures include an unspecified algorithm".into(),
+                ));
+            }
+            let best_rank = candidates
+                .iter()
+                .filter_map(|(_, _, rank)| *rank)
+                .min()
+                .unwrap_or(usize::MAX);
+            let mut winners: Vec<(sfv::Key, sfv::InnerList)> = candidates
+                .into_iter()
+                .filter_map(|(label, innerlist, rank)| {
+                    (rank == Some(best_rank)).then_some((label, innerlist))
+                })
+                .collect();
+            if winners.len() != 1 {
+                return Err(ImplementationError::ParsingError(
+                    "Ambiguous signatures: multiple web-bot-auth signatures share the highest-precedence algorithm".into(),
+                ));
+            }
+            winners.remove(0)
         };
 
-        Ok(web_bot_auth_verifier)
+        validate_wba_innerlist(&signature_input, &innerlist, !signature_agents.is_empty())?;
+        let message_verifier =
+            MessageVerifier::from_selected(message, label, innerlist, &mut signature_header)?;
+        let parsed_directories = resolve_signature_agents(&signature_agents, &message_verifier)?;
+
+        Ok(Self {
+            message_verifier,
+            parsed_directories,
+            allowed_algorithms: Some(algorithms.to_vec()),
+        })
+    }
+
+    /// Parse every `tag="web-bot-auth"` signature in `message` in wire order.
+    pub fn parse_all(message: &impl SignedMessage) -> Result<Vec<Self>, ImplementationError> {
+        let signature_agents = message.lookup_component(&CoveredComponent::HTTP(HTTPField {
+            name: "signature-agent".to_string(),
+            parameters: components::HTTPFieldParametersSet(vec![]),
+        }));
+        let (signature_input, mut signature_header) = parse_signature_dictionaries(message)?;
+        let mut verifiers = Vec::new();
+
+        for (label, listentry) in &signature_input {
+            let sfv::ListEntry::InnerList(innerlist) = listentry else {
+                continue;
+            };
+            if !is_wba_tagged(innerlist) {
+                continue;
+            }
+            validate_wba_innerlist(&signature_input, innerlist, !signature_agents.is_empty())?;
+            let message_verifier = MessageVerifier::from_selected(
+                message,
+                label.clone(),
+                innerlist.clone(),
+                &mut signature_header,
+            )?;
+            let parsed_directories =
+                resolve_signature_agents(&signature_agents, &message_verifier)?;
+            verifiers.push(Self {
+                message_verifier,
+                parsed_directories,
+                allowed_algorithms: None,
+            });
+        }
+
+        if verifiers.is_empty() {
+            return Err(ImplementationError::ParsingError(
+                "No matching label and signature base found".into(),
+            ));
+        }
+
+        Ok(verifiers)
     }
 
     /// Obtain list of Signature-Agents parsed and ready. This method is ideal for populating
@@ -346,13 +504,13 @@ impl WebBotAuthVerifier {
         &self.parsed_directories
     }
 
-    /// Verify the messsage, consuming the verifier in the process.
+    /// Verify the message, consuming the verifier in the process.
     /// If `key_id` is not supplied, a key ID to fetch the public key
     /// from `keyring` will be sourced from the `keyid` parameter
     /// within the message.
     ///
     /// Sourced `keyid` parameters that use shared HMAC will not be verified
-    /// per https://www.ietf.org/archive/id/draft-ietf-webbotauth-httpsig-protocol-01.html#section-6.4
+    /// per <https://www.ietf.org/archive/id/draft-ietf-webbotauth-httpsig-protocol-01.html#section-6.4>
     ///
     /// This fails closed when `created` is in the future or `expires` is in the
     /// past (or unparsable), returning [`WebBotAuthError::SignatureCreatedInFuture`]
@@ -384,7 +542,8 @@ impl WebBotAuthVerifier {
             ));
         }
 
-        self.reject_shared_hmac()?;
+        self.reject_shared_hmac(keyring, key_id.as_ref())?;
+        self.check_allowed_algorithm(keyring, key_id.as_ref())?;
 
         self.message_verifier.verify(keyring, key_id)
     }
@@ -402,7 +561,8 @@ impl WebBotAuthVerifier {
         keyring: &KeyRing,
         key_id: Option<String>,
     ) -> Result<AdvisoryVerification, ImplementationError> {
-        self.reject_shared_hmac()?;
+        self.reject_shared_hmac(keyring, key_id.as_ref())?;
+        self.check_allowed_algorithm(keyring, key_id.as_ref())?;
         let advisory = self
             .message_verifier
             .parsed
@@ -414,14 +574,53 @@ impl WebBotAuthVerifier {
         Ok(AdvisoryVerification { timing, advisory })
     }
 
+    fn resolved_key_algorithm(
+        &self,
+        keyring: &KeyRing,
+        key_id: Option<&String>,
+    ) -> Option<Algorithm> {
+        key_id
+            .or(self
+                .message_verifier
+                .parsed
+                .base
+                .parameters
+                .details
+                .keyid
+                .as_ref())
+            .and_then(|id| keyring.get(id))
+            .map(|(alg, _)| *alg)
+    }
+
+    fn check_allowed_algorithm(
+        &self,
+        keyring: &KeyRing,
+        key_id: Option<&String>,
+    ) -> Result<(), ImplementationError> {
+        let Some(allowed) = &self.allowed_algorithms else {
+            return Ok(());
+        };
+        if let Some(alg) = self.resolved_key_algorithm(keyring, key_id)
+            && !allowed.contains(&alg)
+        {
+            return Err(ImplementationError::UnsupportedAlgorithm(alg));
+        }
+        Ok(())
+    }
+
     /// Refuse to verify a message if it specifies a shared HMAC auth method. This is unique to
     /// Web Bot Auth and is not enforced for generic HTTP message signatures. While shared HMAC is
     /// not supported in underlying keyrings today, this enforces the contract at the Web Bot Auth
     /// level rather than render the generic HTTP message signatures library non-compliant.
-    fn reject_shared_hmac(&self) -> Result<(), ImplementationError> {
+    fn reject_shared_hmac(
+        &self,
+        keyring: &KeyRing,
+        key_id: Option<&String>,
+    ) -> Result<(), ImplementationError> {
         let parameters = &self.message_verifier.parsed.base.parameters;
-        if parameters.raw.get("alg").is_some()
-            && parameters.details.algorithm.as_ref() == Some(&Algorithm::HmacSha256)
+        if (parameters.raw.get("alg").is_some()
+            && parameters.details.algorithm == Some(Algorithm::HmacSha256))
+            || self.resolved_key_algorithm(keyring, key_id) == Some(Algorithm::HmacSha256)
         {
             return Err(ImplementationError::UnsupportedAlgorithm(
                 Algorithm::HmacSha256,
@@ -870,7 +1069,15 @@ mod tests {
             public_key.to_vec(),
         );
 
-        let verifier = WebBotAuthVerifier::parse(&msg).unwrap();
+        let err = WebBotAuthVerifier::parse(&msg).unwrap_err();
+        assert!(matches!(
+            err,
+            ImplementationError::UnsupportedAlgorithm(Algorithm::HmacSha256)
+        ));
+
+        let mut verifiers = WebBotAuthVerifier::parse_all(&msg).unwrap();
+        assert_eq!(verifiers.len(), 1);
+        let verifier = verifiers.remove(0);
         let advisory = verifier
             .get_parsed_label()
             .base
@@ -886,9 +1093,7 @@ mod tests {
             ImplementationError::UnsupportedAlgorithm(Algorithm::HmacSha256)
         ));
 
-        // The opt-in path enforces the same contract despite skipping the
-        // expiry window checks.
-        let verifier = WebBotAuthVerifier::parse(&msg).unwrap();
+        let verifier = WebBotAuthVerifier::parse_all(&msg).unwrap().remove(0);
         let err = verifier.verify_ignore_expiry(&keyring, None).unwrap_err();
         assert!(matches!(
             err,
@@ -1257,5 +1462,200 @@ mod tests {
             verifier.get_signature_agents()[0],
             SignatureAgentLink::Directory("https://myexample.com".to_string())
         );
+    }
+
+    #[derive(Clone)]
+    struct TestMessage {
+        authority: String,
+        signature: String,
+        signature_input: String,
+        signature_agent: Option<String>,
+    }
+
+    impl TestMessage {
+        fn new(signature_input: String, signature: String) -> Self {
+            Self {
+                authority: "example.com".into(),
+                signature,
+                signature_input,
+                signature_agent: None,
+            }
+        }
+
+        fn from_vector(v: &serde_json::Value) -> Self {
+            let target = url::Url::parse(v["target_url"].as_str().unwrap()).unwrap();
+            Self {
+                authority: target.authority().into(),
+                signature: v["signature"].as_str().unwrap().into(),
+                signature_input: v["signature_input"].as_str().unwrap().into(),
+                signature_agent: v
+                    .get("signature_agent")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string),
+            }
+        }
+    }
+
+    impl message_signatures::UnsignedMessage for TestMessage {
+        fn fetch_components_to_cover(&self) -> indexmap::IndexMap<CoveredComponent, String> {
+            indexmap::IndexMap::from_iter([(
+                CoveredComponent::Derived(DerivedComponent::Authority { req: false }),
+                self.authority.clone(),
+            )])
+        }
+        fn register_header_contents(&mut self, sig_in: String, sig: String) {
+            self.signature_input = format!("sig1={sig_in}");
+            self.signature = format!("sig1={sig}");
+        }
+    }
+
+    impl SignedMessage for TestMessage {
+        fn lookup_component(&self, name: &CoveredComponent) -> Vec<String> {
+            use sfv::FieldType;
+            match name {
+                CoveredComponent::Derived(DerivedComponent::Authority { .. }) => {
+                    vec![self.authority.clone()]
+                }
+                CoveredComponent::HTTP(HTTPField { name, parameters }) => match name.as_str() {
+                    "signature" => vec![self.signature.clone()],
+                    "signature-input" => vec![self.signature_input.clone()],
+                    "signature-agent" => {
+                        let Some(raw) = &self.signature_agent else {
+                            return vec![];
+                        };
+                        match parameters.0.as_slice() {
+                            [] => vec![raw.clone()],
+                            [HTTPFieldParameters::Key(key)] => sfv::Parser::new(raw)
+                                .parse_dictionary::<sfv::Dictionary>()
+                                .unwrap()
+                                .get(key.as_str())
+                                .and_then(|e| sfv::List::from(vec![e.clone()]).serialize())
+                                .into_iter()
+                                .collect(),
+                            _ => vec![],
+                        }
+                    }
+                    _ => vec![],
+                },
+                _ => vec![],
+            }
+        }
+    }
+
+    #[test]
+    fn test_mldsa44_and_dual_vectors() {
+        let arch: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../packages/web-bot-auth/test/test_data/web_bot_auth_architecture_v2.json"
+        ))
+        .unwrap();
+        let mut counts = (0usize, 0usize);
+        for v in &arch {
+            let jwk: keyring::Thumbprintable = serde_json::from_value(v["key"].clone()).unwrap();
+            let Ok(alg) = jwk.algorithm() else { continue };
+            let mut keyring = KeyRing::default();
+            keyring.try_import_jwk(&jwk).unwrap();
+            let verifier = WebBotAuthVerifier::parse(&TestMessage::from_vector(v)).unwrap();
+            assert_eq!(
+                verifier
+                    .get_parsed_label()
+                    .base
+                    .parameters
+                    .details
+                    .algorithm,
+                Some(alg)
+            );
+            verifier.verify(&keyring, None).unwrap();
+            if alg == Algorithm::Ed25519 {
+                counts.0 += 1
+            } else {
+                counts.1 += 1
+            }
+        }
+        assert_eq!(counts, (2, 2));
+
+        let dual: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../packages/web-bot-auth/test/test_data/web_bot_auth_dual_signature_v1.json"
+        ))
+        .unwrap();
+        assert_eq!(dual.len(), 2);
+        for v in &dual {
+            let mut keyring = KeyRing::default();
+            for entry in v["signatures"].as_array().unwrap() {
+                keyring
+                    .try_import_jwk(&serde_json::from_value(entry["key"].clone()).unwrap())
+                    .unwrap();
+            }
+            let msg = TestMessage::from_vector(v);
+
+            let v_def = WebBotAuthVerifier::parse(&msg).unwrap();
+            assert_eq!(v_def.get_parsed_label().label.as_str(), "sig2");
+            v_def.verify(&keyring, None).unwrap();
+
+            for algs in [
+                &[Algorithm::Ed25519, Algorithm::MlDsa44][..],
+                &[Algorithm::Ed25519],
+            ] {
+                let v_ed = WebBotAuthVerifier::parse_with_algorithms(&msg, algs).unwrap();
+                assert_eq!(v_ed.get_parsed_label().label.as_str(), "sig1");
+                v_ed.verify(&keyring, None).unwrap();
+            }
+
+            let all = WebBotAuthVerifier::parse_all(&msg).unwrap();
+            assert_eq!(all.len(), 2);
+            for verifier in all {
+                verifier.verify(&keyring, None).unwrap();
+            }
+
+            let mut tampered = msg.clone();
+            tampered.signature = msg.signature.replacen("sig2=:", "sig2=:AAAA", 1);
+            assert!(
+                WebBotAuthVerifier::parse(&tampered)
+                    .unwrap()
+                    .verify(&keyring, None)
+                    .is_err()
+            );
+
+            let mut malformed = msg.clone();
+            malformed.signature_input = msg.signature_input.replacen(
+                ";created=1735689600;keyid=\"XqS8",
+                ";keyid=\"XqS8",
+                1,
+            );
+            assert_ne!(malformed.signature_input, msg.signature_input);
+            assert!(WebBotAuthVerifier::parse(&malformed).is_err());
+        }
+    }
+
+    #[test]
+    fn test_mldsa44_signing_then_verifying() {
+        use base64::{Engine as _, engine::general_purpose};
+
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/rfc9421-keys/mldsa44.json"))
+                .unwrap();
+        let jwk: keyring::Thumbprintable = serde_json::from_value(raw.clone()).unwrap();
+        let seed = general_purpose::URL_SAFE_NO_PAD
+            .decode(raw["priv"].as_str().unwrap())
+            .unwrap();
+        let mut keyring = KeyRing::default();
+        keyring.try_import_jwk(&jwk).unwrap();
+
+        let mut msg = TestMessage::new(String::new(), String::new());
+        message_signatures::MessageSigner {
+            keyid: jwk.b64_thumbprint(),
+            nonce: "mldsa44-rust-roundtrip".into(),
+            tag: "web-bot-auth".into(),
+        }
+        .generate_signature_headers_content(
+            &mut msg,
+            Duration::from_secs(60),
+            Algorithm::MlDsa44,
+            &seed,
+        )
+        .unwrap();
+
+        let verifier = WebBotAuthVerifier::parse(&msg).unwrap();
+        assert_eq!(verifier.get_parsed_label().signature.len(), 2420);
+        verifier.verify(&keyring, None).unwrap();
     }
 }

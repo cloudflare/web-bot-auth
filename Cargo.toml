@@ -24,6 +24,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 indexmap = "2.0"
 sfv = "0.16.0"
 serde = { version = "1.0", features = ["derive"] }

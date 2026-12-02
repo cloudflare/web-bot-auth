@@ -61,10 +61,19 @@ struct KeyValidationInfo {
 }
 
 #[derive(Serialize, Deserialize)]
-struct RawKeyData {
-    kty: String,
-    crv: String,
-    x: String,
+#[serde(untagged)]
+enum RawKeyData {
+    Okp {
+        kty: String,
+        crv: String,
+        x: String,
+    },
+    Akp {
+        kty: String,
+        alg: String,
+        #[serde(rename = "pub")]
+        pub_key: String,
+    },
 }
 
 struct SignedDirectory<'a> {
@@ -379,9 +388,36 @@ fn main() -> Result<(), String> {
             error: None,
         };
 
-        if let Thumbprintable::OKP { crv, x } = key {
-            if *crv == "Ed25519" {
+        let supported_key = match key {
+            Thumbprintable::OKP { crv, x } if crv == "Ed25519" => {
                 info!("Key was identified as an Ed25519 key");
+                Ok((
+                    x.as_str(),
+                    RawKeyData::Okp {
+                        kty: "OKP".into(),
+                        crv: crv.clone(),
+                        x: x.clone(),
+                    },
+                ))
+            }
+            Thumbprintable::OKP { crv, .. } => Err(format!("Unsupported curve: {}", crv)),
+            Thumbprintable::AKP { alg, pub_key } if alg == "ML-DSA-44" => {
+                info!("Key was identified as an ML-DSA-44 key");
+                Ok((
+                    pub_key.as_str(),
+                    RawKeyData::Akp {
+                        kty: "AKP".into(),
+                        alg: alg.clone(),
+                        pub_key: pub_key.clone(),
+                    },
+                ))
+            }
+            Thumbprintable::AKP { alg, .. } => Err(format!("Unsupported algorithm: {}", alg)),
+            _ => Err("Unsupported key type".to_string()),
+        };
+
+        match supported_key {
+            Ok((encoded_pub, raw_key_data)) => {
                 key_info.valid = true;
 
                 let import_error = import_errors.get(index).and_then(|opt| opt.as_ref());
@@ -389,7 +425,7 @@ fn main() -> Result<(), String> {
                     Some(err) => {
                         key_info.error = Some(format!(
                             "Could not import key with encoded public key {}, encountered error {:?}",
-                            x, err
+                            encoded_pub, err
                         ));
                         key_info.valid = false;
                     }
@@ -408,21 +444,14 @@ fn main() -> Result<(), String> {
                         match proof {
                             Ok(()) => {
                                 key_info.signature_verified = well_known;
-                                key_info.raw_key_data = Some(RawKeyData {
-                                    kty: "OKP".into(),
-                                    crv: crv.clone(),
-                                    x: x.clone(),
-                                });
+                                key_info.raw_key_data = Some(raw_key_data);
                             }
                             Err(error) => key_info.error = Some(error.to_string()),
                         }
                     }
                 }
-            } else {
-                key_info.error = Some(format!("Unsupported curve: {}", crv));
             }
-        } else {
-            key_info.error = Some("Unsupported key type".to_string());
+            Err(err) => key_info.error = Some(err),
         }
 
         validated_keys.push(key_info);
@@ -554,38 +583,47 @@ mod tests {
             "../../../packages/web-bot-auth/test/test_data/web_bot_auth_directory_response_v1.json"
         ))
         .unwrap();
-        let response = &vectors[0]["response"];
-        let body = response["body"].as_str().unwrap().as_bytes();
-        let keys = parse_jwks(body, true).unwrap();
-        let keyid = keys.keys[0].b64_thumbprint();
-        let mut keyring = KeyRing::default();
-        keyring.import_jwks(keys);
-        let mut headers = reqwest::header::HeaderMap::new();
-        for (name, value) in response["headers"].as_object().unwrap() {
-            headers.insert(
-                reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-                value.as_str().unwrap().parse().unwrap(),
-            );
-        }
-        let directory = SignedDirectory {
-            headers: &headers,
-            authority: "signature-agent.test".into(),
-        };
-        directory.verify(body, &keyid, &keyring).unwrap();
-        assert!(directory.verify(b"altered body", &keyid, &keyring).is_err());
-        headers.remove("Signature");
-        assert!(
-            SignedDirectory {
-                headers: &headers,
-                authority: "signature-agent.test".into()
+        let vectors = vectors.as_array().unwrap();
+        assert_eq!(vectors.len(), 3);
+        for vector in vectors {
+            let response = &vector["response"];
+            let body = response["body"].as_str().unwrap().as_bytes();
+            let keys = parse_jwks(body, true).unwrap();
+            let mut keyring = KeyRing::default();
+            for err in keyring.import_jwks(keys.clone()) {
+                assert!(err.is_none(), "unexpected import error: {err:?}");
             }
-            .verify(body, &keyid, &keyring)
-            .is_err()
-        );
-        let mut value: serde_json::Value = serde_json::from_slice(body).unwrap();
-        value["keys"][0]["kid"] = serde_json::json!("operator-label");
-        let body = serde_json::to_vec(&value).unwrap();
-        assert!(parse_jwks(&body, false).is_ok());
-        assert!(parse_jwks(&body, true).is_err());
+            let mut headers = reqwest::header::HeaderMap::new();
+            for (name, value) in response["headers"].as_object().unwrap() {
+                headers.insert(
+                    reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    value.as_str().unwrap().parse().unwrap(),
+                );
+            }
+            let directory = SignedDirectory {
+                headers: &headers,
+                authority: "signature-agent.test".into(),
+            };
+            for key in &keys.keys {
+                let keyid = key.b64_thumbprint();
+                directory.verify(body, &keyid, &keyring).unwrap();
+                assert!(directory.verify(b"altered body", &keyid, &keyring).is_err());
+            }
+            let first_keyid = keys.keys[0].b64_thumbprint();
+            headers.remove("Signature");
+            assert!(
+                SignedDirectory {
+                    headers: &headers,
+                    authority: "signature-agent.test".into()
+                }
+                .verify(body, &first_keyid, &keyring)
+                .is_err()
+            );
+            let mut value: serde_json::Value = serde_json::from_slice(body).unwrap();
+            value["keys"][0]["kid"] = serde_json::json!("operator-label");
+            let body = serde_json::to_vec(&value).unwrap();
+            assert!(parse_jwks(&body, false).is_ok());
+            assert!(parse_jwks(&body, true).is_err());
+        }
     }
 }

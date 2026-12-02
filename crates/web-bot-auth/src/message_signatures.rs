@@ -66,15 +66,7 @@ impl From<sfv::Parameters> for SignatureParams {
             match key.as_str() {
                 "alg" => {
                     parameter_details.algorithm = val.as_string().and_then(|algorithm_string| {
-                        match algorithm_string.as_str() {
-                            "ed25519" => Some(Algorithm::Ed25519),
-                            "rsa-pss-sha512" => Some(Algorithm::RsaPssSha512),
-                            "rsa-v1_5-sha256" => Some(Algorithm::RsaV1_5Sha256),
-                            "hmac-sha256" => Some(Algorithm::HmacSha256),
-                            "ecdsa-p256-sha256" => Some(Algorithm::EcdsaP256Sha256),
-                            "ecdsa-p384-sha384" => Some(Algorithm::EcdsaP384Sha384),
-                            _ => None,
-                        }
+                        Algorithm::from_alg(algorithm_string.as_str())
                     });
                 }
                 "keyid" => {
@@ -320,6 +312,13 @@ impl GenerateSignature for [u8] {
 
                 signing_key_dalek.sign(msg).to_bytes().to_vec()
             }
+            Algorithm::MlDsa44 => {
+                use ml_dsa::{KeyInit, MlDsa44, Signer, SigningKey};
+                let signing_key = SigningKey::<MlDsa44>::new_from_slice(self)
+                    .map_err(|_| ImplementationError::InvalidKeyLength)?;
+
+                signing_key.sign(msg).encode().to_vec()
+            }
             other => return Err(ImplementationError::UnsupportedAlgorithm(other)),
         };
 
@@ -551,6 +550,14 @@ fn parse_signature_dictionary(
     Ok(dictionary)
 }
 
+pub(crate) fn parse_signature_dictionaries(
+    message: &impl SignedMessage,
+) -> Result<(sfv::Dictionary, sfv::Dictionary), ImplementationError> {
+    let signature_input = parse_signature_dictionary(message, "Signature-Input")?;
+    let signature_header = parse_signature_dictionary(message, "Signature")?;
+    Ok((signature_input, signature_header))
+}
+
 impl MessageVerifier {
     /// Parse a message into a structure that is ready for verification against an
     /// external key with a suitable algorithm. `pick` is a predicate
@@ -564,20 +571,7 @@ impl MessageVerifier {
     where
         P: Fn(&(sfv::Key, sfv::InnerList)) -> bool,
     {
-        Self::parse_with_input_check(message, pick, |_, _| Ok(()))
-    }
-
-    pub(crate) fn parse_with_input_check<P>(
-        message: &impl SignedMessage,
-        pick: P,
-        check_input: impl FnOnce(&sfv::Dictionary, &sfv::InnerList) -> Result<(), ImplementationError>,
-    ) -> Result<Self, ImplementationError>
-    where
-        P: Fn(&(sfv::Key, sfv::InnerList)) -> bool,
-    {
-        let signature_input = parse_signature_dictionary(message, "Signature-Input")?;
-        let mut signature_header = parse_signature_dictionary(message, "Signature")?;
-
+        let (signature_input, mut signature_header) = parse_signature_dictionaries(message)?;
         let (label, innerlist) = signature_input
             .iter()
             .filter_map(|(label, listentry)| match listentry {
@@ -588,9 +582,15 @@ impl MessageVerifier {
             .ok_or(ImplementationError::ParsingError(
                 "No matching label and signature base found".into(),
             ))?;
+        Self::from_selected(message, label, innerlist, &mut signature_header)
+    }
 
-        check_input(&signature_input, &innerlist)?;
-
+    pub(crate) fn from_selected(
+        message: &impl SignedMessage,
+        label: sfv::Key,
+        innerlist: sfv::InnerList,
+        signature_header: &mut sfv::Dictionary,
+    ) -> Result<Self, ImplementationError> {
         let signature = match signature_header.shift_remove(&label).ok_or(
             ImplementationError::ParsingError("No matching signature found from label".into()),
         )? {
@@ -624,7 +624,7 @@ impl MessageVerifier {
         })
     }
 
-    /// Verify the messsage, consuming the verifier in the process.
+    /// Verify the message, consuming the verifier in the process.
     /// If `key_id` is not supplied, a key ID to fetch the public key
     /// from `keyring` will be sourced from the `keyid` parameter
     /// within the message. Returns information about how long verification
@@ -677,10 +677,32 @@ impl MessageVerifier {
                         verification: (UtcDateTime::now() - verification).unsigned_abs(),
                     })
             }
-            (Algorithm::Ed25519, PreparedKey::Ed25519(None)) => {
+            (Algorithm::MlDsa44, PreparedKey::MlDsa44(Some(verifying_key))) => {
+                use ml_dsa::{EncodedSignature, MlDsa44, Signature, Verifier};
+
+                let encoded =
+                    <&EncodedSignature<MlDsa44>>::try_from(self.parsed.signature.as_slice())
+                        .map_err(|_| ImplementationError::InvalidSignatureLength)?;
+                let sig = Signature::<MlDsa44>::decode(encoded).ok_or_else(|| {
+                    ImplementationError::FailedToVerify(ed25519_dalek::SignatureError::new())
+                })?;
+
+                let verification = UtcDateTime::now();
+                verifying_key
+                    .verify(base_representation.as_bytes(), &sig)
+                    .map_err(|_| {
+                        ImplementationError::FailedToVerify(ed25519_dalek::SignatureError::new())
+                    })
+                    .map(|()| SignatureTiming {
+                        generation,
+                        verification: (UtcDateTime::now() - verification).unsigned_abs(),
+                    })
+            }
+            (Algorithm::Ed25519, PreparedKey::Ed25519(None))
+            | (Algorithm::MlDsa44, PreparedKey::MlDsa44(None)) => {
                 Err(ImplementationError::InvalidKeyLength)
             }
-            (other, _) => Err(ImplementationError::UnsupportedAlgorithm(other.clone())),
+            (other, _) => Err(ImplementationError::UnsupportedAlgorithm(*other)),
         }
     }
 }
@@ -1006,6 +1028,7 @@ mod tests {
     fn test_algorithm_display_round_trips_through_alg_parameter() {
         for algorithm in [
             Algorithm::Ed25519,
+            Algorithm::MlDsa44,
             Algorithm::RsaPssSha512,
             Algorithm::RsaV1_5Sha256,
             Algorithm::HmacSha256,
