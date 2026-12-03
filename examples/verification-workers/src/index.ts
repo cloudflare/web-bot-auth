@@ -412,7 +412,7 @@ async function resolveVerifier(
 			continue;
 		}
 	}
-	throw new Error(`unknown key ${keyid}`);
+	return undefined;
 }
 
 function fields(headers: Headers): FieldOccurrence[] {

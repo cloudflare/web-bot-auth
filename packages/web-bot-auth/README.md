@@ -24,6 +24,7 @@ TypeScript helpers for Web Bot Auth, as described in [draft-meunier-webbotauth-h
 ## Usage
 
 This section shows basic signing and verification. To select one of several signatures, pass its `label` to `verify`; verify each label separately when all signatures matter.
+Without a `label`, `verify` tries signatures in `algorithms` order and moves to the next one only when your `resolver` returns `undefined` for a key it does not know. A signature whose key was resolved but that fails verification is rejected, and so is a request whose `resolver` throws.
 More concrete examples are provided on [cloudflareresearch/web-bot-auth/examples](https://github.com/cloudflareresearch/web-bot-auth#examples).
 
 ### Research server for debug purposes
@@ -97,10 +98,9 @@ const signedRequest = new Request("https://example.com", {
 const verifier = await verifierFromJWK(RFC_9421_ED25519_TEST_KEY);
 const authenticated = await verify(signedRequest, {
   // Resolve only from trusted local configuration. The candidate is untrusted.
-  resolver: (candidate) => {
-    if (candidate.keyid !== verifier.keyid) throw new Error("unknown key");
-    return verifier;
-  },
+  // Return undefined for an unknown key.
+  resolver: (candidate) =>
+    candidate.keyid === verifier.keyid ? verifier : undefined,
   validate: ({ nonce }) => {
     // Atomically reject a nonce already present in your replay cache.
   },
