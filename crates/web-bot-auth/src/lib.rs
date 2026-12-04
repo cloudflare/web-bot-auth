@@ -396,7 +396,7 @@ impl WebBotAuthVerifier {
                     let alg_str = bare.as_string().ok_or_else(|| {
                         ImplementationError::ParsingError("`alg` parameter must be a string".into())
                     })?;
-                    let parsed_alg = Algorithm::from_alg(alg_str.as_str());
+                    let parsed_alg = alg_str.as_str().parse::<Algorithm>().ok();
                     if let Some(alg) = parsed_alg
                         && let Some(rank) = algorithms.iter().position(|allowed| *allowed == alg)
                     {
