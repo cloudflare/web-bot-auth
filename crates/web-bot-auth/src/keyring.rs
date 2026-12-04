@@ -59,17 +59,19 @@ pub enum Algorithm {
     EcdsaP384Sha384,
 }
 
-impl Algorithm {
-    pub(crate) fn from_alg(value: &str) -> Option<Self> {
+impl std::str::FromStr for Algorithm {
+    type Err = KeyringError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "ed25519" => Some(Algorithm::Ed25519),
-            "ml-dsa-44" => Some(Algorithm::MlDsa44),
-            "rsa-pss-sha512" => Some(Algorithm::RsaPssSha512),
-            "rsa-v1_5-sha256" => Some(Algorithm::RsaV1_5Sha256),
-            "hmac-sha256" => Some(Algorithm::HmacSha256),
-            "ecdsa-p256-sha256" => Some(Algorithm::EcdsaP256Sha256),
-            "ecdsa-p384-sha384" => Some(Algorithm::EcdsaP384Sha384),
-            _ => None,
+            "ed25519" => Ok(Algorithm::Ed25519),
+            "ml-dsa-44" => Ok(Algorithm::MlDsa44),
+            "rsa-pss-sha512" => Ok(Algorithm::RsaPssSha512),
+            "rsa-v1_5-sha256" => Ok(Algorithm::RsaV1_5Sha256),
+            "hmac-sha256" => Ok(Algorithm::HmacSha256),
+            "ecdsa-p256-sha256" => Ok(Algorithm::EcdsaP256Sha256),
+            "ecdsa-p384-sha384" => Ok(Algorithm::EcdsaP384Sha384),
+            _ => Err(KeyringError::UnsupportedAlgorithm),
         }
     }
 }

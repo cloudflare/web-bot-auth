@@ -66,9 +66,9 @@ impl From<sfv::Parameters> for SignatureParams {
         for (key, val) in &value {
             match key.as_str() {
                 "alg" => {
-                    parameter_details.algorithm = val.as_string().and_then(|algorithm_string| {
-                        Algorithm::from_alg(algorithm_string.as_str())
-                    });
+                    parameter_details.algorithm = val
+                        .as_string()
+                        .and_then(|algorithm_string| algorithm_string.as_str().parse().ok());
                 }
                 "keyid" => {
                     parameter_details.keyid = val.as_string().map(|s| s.as_str().to_string());
