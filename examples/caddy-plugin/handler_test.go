@@ -247,6 +247,8 @@ func TestValidateAppliesWebBotAuthRules(t *testing.T) {
 			mutate:  func(r *http.Request) { r.Header.Set("Signature-Agent", `sig2="https://bot.example"`) },
 			wantErr: "does not cover its Signature-Agent member",
 		},
+		{name: "@target-uri instead of @authority", opts: signingOptions{fields: httpsiggo.Fields("@target-uri")}, valid: true},
+		{name: "neither @authority nor @target-uri", opts: signingOptions{fields: httpsiggo.Fields("@method")}},
 		{name: "Signature-Agent neither Dictionary nor String", opts: signingOptions{signatureAgent: `https://bot.example`, fields: []httpsiggo.SignedField{authority, legacyAgent}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
