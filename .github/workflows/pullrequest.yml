@@ -28,6 +28,25 @@ jobs:
       - run: npm run lint
       - run: npm run test
 
+  test-go:
+    name: Test Go examples
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: examples/caddy-plugin
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: examples/caddy-plugin/go.mod
+          cache-dependency-path: examples/caddy-plugin/go.sum
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test ./...
+
   test-rust:
     name: Test Rust
     timeout-minutes: 15
