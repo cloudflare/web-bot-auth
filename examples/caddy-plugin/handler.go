@@ -84,7 +84,9 @@ const webBotAuthTag = "web-bot-auth"
 func verifyProfile(label string) httpsig.VerifyProfile {
 	return httpsig.VerifyProfile{
 		AllowedAlgorithms: []httpsig.Algorithm{httpsig.Algo_ED25519},
-		RequiredFields:    httpsig.Fields("@authority"),
+		// The draft requires @authority or @target-uri; coversTarget checks for either,
+		// since RequiredFields would demand both.
+		RequiredFields: httpsig.Fields(),
 		// Section 5.2 of draft-ietf-webbotauth-httpsig-protocol-00
 		RequiredMetadata:     []httpsig.Metadata{httpsig.MetaCreated, httpsig.MetaExpires, httpsig.MetaKeyID, httpsig.MetaTag},
 		DisallowedMetadata:   []httpsig.Metadata{},
@@ -157,6 +159,14 @@ func coversSignatureAgent(r *http.Request, label string, components sfv.InnerLis
 	})
 }
 
+// coversTarget reports whether a signature covers @authority or @target-uri without
+// parameters, one of which draft-ietf-webbotauth-httpsig-protocol requires.
+func coversTarget(components sfv.InnerList) bool {
+	return slices.ContainsFunc(components.Items, func(component sfv.Item) bool {
+		return (component.Value == "@authority" || component.Value == "@target-uri") && len(component.Params.Names()) == 0
+	})
+}
+
 // combineSignatureFieldLines puts each of Signature-Input and Signature on one field line.
 // httpsig-go v1.2.2 reads only the first line of each (remitly-oss/httpsig-go#18), so it
 // can't find a signature whose members arrive on a later line. RFC 9110 Section 5.3 lets
@@ -178,6 +188,10 @@ func (v *SignatureValidator) Validate(r *http.Request) (string, error) {
 	var lastErr error
 	for _, candidate := range labels {
 		label := candidate.label
+		if !coversTarget(candidate.components) {
+			lastErr = fmt.Errorf("signature %s covers neither @authority nor @target-uri", label)
+			continue
+		}
 		if !coversSignatureAgent(r, label, candidate.components) {
 			lastErr = fmt.Errorf("signature %s does not cover its Signature-Agent member", label)
 			continue
