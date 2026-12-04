@@ -409,10 +409,6 @@ export const generateDebugHTML = (turnstileSiteKey: string) => `<!DOCTYPE html>
         }
       }
 
-      if (imported === 0 && warnings.length === 0) {
-        errors.push("Directory does not contain an importable key");
-      }
-
       return { errors, warnings };
     };
 

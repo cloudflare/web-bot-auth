@@ -465,6 +465,11 @@ impl WebBotAuthVerifier {
     }
 
     /// Parse every `tag="web-bot-auth"` signature in `message` in wire order.
+    ///
+    /// Unlike [`Self::parse`] and [`Self::parse_with_algorithms`], returned verifiers do not
+    /// enforce an algorithm allow-list or fail-closed precedence (shared HMAC is still rejected).
+    /// Callers must enforce their own algorithm policy and must not fall back to a weaker
+    /// signature after a preferred signature fails verification.
     pub fn parse_all(message: &impl SignedMessage) -> Result<Vec<Self>, ImplementationError> {
         let signature_agents = message.lookup_component(&CoveredComponent::HTTP(HTTPField {
             name: "signature-agent".to_string(),

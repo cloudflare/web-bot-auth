@@ -146,7 +146,7 @@ async function serveExampleDirectory(request: Request): Promise<Response> {
 	return response;
 }
 
-export async function fetchSelfResource(
+async function fetchSelfResource(
 	url: URL,
 	env: Env
 ): Promise<Response | undefined> {
@@ -184,7 +184,7 @@ interface FeatureCheck {
 	readonly reason?: string;
 }
 
-export interface DirectoryTrace {
+interface DirectoryTrace {
 	readonly url: string;
 	readonly well_known: boolean;
 	readonly features: {
@@ -201,7 +201,7 @@ export interface DirectoryTrace {
 	}[];
 }
 
-export async function inspectDirectory(
+async function inspectDirectory(
 	targetUrl: string,
 	response: Response,
 	body: string,
@@ -389,6 +389,7 @@ async function fetchDirectory(
 	}
 	const { jwks } = parseSignatureAgentCard({ jwks: JSON.parse(body) });
 	if (jwks === undefined) throw new Error("directory has no keys");
+	// Keep /v0/api/verify relaxed for pre-protocol-01 directories; /v0/api/debug reports full checks.
 	if (onDirectory !== undefined) {
 		onDirectory(
 			await inspectDirectory(target.href, response, body, jwks.keys, keyid)
@@ -585,7 +586,10 @@ export default {
 		}
 
 		if (url.pathname === "/v0/api/proxy-directory") {
-			return proxyDirectoryRequest(request, env);
+			return proxyDirectoryRequest(request, env, {
+				fetchSelfResource,
+				inspectDirectory,
+			});
 		}
 
 		if (url.pathname.startsWith(HTTP_MESSAGE_SIGNATURES_DIRECTORY)) {

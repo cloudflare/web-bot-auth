@@ -15,8 +15,21 @@
 import {
 	HTTP_MESSAGE_SIGNATURES_DIRECTORY,
 	parseSignatureAgentCard,
+	type WebBotJsonWebKey,
 } from "web-bot-auth";
-import { fetchSelfResource, inspectDirectory } from "./index";
+
+export interface ProxyDirectoryDeps {
+	readonly fetchSelfResource: (
+		url: URL,
+		env: Env
+	) => Promise<Response | undefined>;
+	readonly inspectDirectory: (
+		targetUrl: string,
+		response: Response,
+		body: string,
+		keys: readonly WebBotJsonWebKey[]
+	) => Promise<unknown>;
+}
 
 const DIRECTORY_FETCH_TIMEOUT_MS = 5_000;
 const DIRECTORY_RESPONSE_MAX_BYTES = 64_000;
@@ -135,7 +148,8 @@ export async function readTextWithLimit(
 
 export async function proxyDirectoryRequest(
 	request: Request,
-	env: Env
+	env: Env,
+	deps: ProxyDirectoryDeps
 ): Promise<Response> {
 	if (request.method !== "POST") {
 		return errorResponse("Method not allowed", 405);
@@ -179,7 +193,7 @@ export async function proxyDirectoryRequest(
 	let response: Response;
 	try {
 		response =
-			(await fetchSelfResource(parsed, env)) ??
+			(await deps.fetchSelfResource(parsed, env)) ??
 			(await fetch(parsed.toString(), {
 				redirect: "manual",
 				signal: AbortSignal.timeout(DIRECTORY_FETCH_TIMEOUT_MS),
@@ -213,7 +227,12 @@ export async function proxyDirectoryRequest(
 		if (jwks !== undefined) {
 			headers["Access-Control-Expose-Headers"] = "X-Directory-Features";
 			headers["X-Directory-Features"] = JSON.stringify(
-				await inspectDirectory(parsed.toString(), response, text, jwks.keys)
+				await deps.inspectDirectory(
+					parsed.toString(),
+					response,
+					text,
+					jwks.keys
+				)
 			);
 		}
 	} catch {
