@@ -19,7 +19,7 @@
   "license": "Apache-2.0",
   "version": "0.0.0",
   "devDependencies": {
-    "oxlint": "1.95.0",
+    "oxlint": "1.96.0",
     "prettier": "3.10.1",
     "rimraf": "6.1.4",
     "tsdown": "0.23.7",
