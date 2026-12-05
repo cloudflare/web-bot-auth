@@ -121,9 +121,15 @@ export interface VerifiedWebBotSignature<
 }
 
 export interface VerifyOptions<V extends WebBotVerifier = WebBotVerifier> {
+  /**
+   * Return the verifier for `candidate.keyid`, or `undefined` when the key is
+   * not known. Without a `label`, `verify` moves to the next signature only on
+   * `undefined`. A thrown error, such as a failed directory fetch, rejects the
+   * request without trying another signature.
+   */
   readonly resolver: (
     candidate: UntrustedWebBotSignatureCandidate
-  ) => V | Promise<V>;
+  ) => V | undefined | Promise<V | undefined>;
   readonly algorithms?: readonly WebBotAlgorithm[];
   readonly label?: string;
   readonly maxAge?: number;
@@ -445,10 +451,13 @@ export function listSignatures(
   return Object.freeze(entries);
 }
 
-function selectLabel(
+// Labels of the web-bot-auth signatures the verifier may try, grouped by
+// algorithm precedence, most preferred first. A group with more than one label
+// is ambiguous. `undefined` leaves label selection to verifySignature.
+function rankLabels(
   request: Request | RequestDescriptor,
   algorithms: readonly WebBotAlgorithm[]
-): string | undefined {
+): readonly (readonly string[])[] | undefined {
   const inputHeader = requestHeader(request, "signature-input");
   if (inputHeader === undefined) return undefined;
   let dictionary: ReturnType<typeof parseDictionary>;
@@ -489,11 +498,10 @@ function selectLabel(
     return policyError("no signature matches allowed algorithms");
   }
   if (candidates.length === 1) {
-    return candidates[0].label;
+    return [[candidates[0].label]];
   }
 
-  let bestRank = Number.POSITIVE_INFINITY;
-  let bestLabels: string[] = [];
+  const groups: string[][] = [];
   for (const candidate of candidates) {
     if (candidate.rank === undefined) {
       throw new SignatureError(
@@ -501,29 +509,73 @@ function selectLabel(
         "An explicit label is required when multiple signatures include an unspecified algorithm"
       );
     }
-    if (candidate.rank < bestRank) {
-      bestRank = candidate.rank;
-      bestLabels = [candidate.label];
-    } else if (candidate.rank === bestRank) {
-      bestLabels.push(candidate.label);
-    }
+    (groups[candidate.rank] ??= []).push(candidate.label);
   }
-  if (bestLabels.length !== 1) {
+  const ranked = groups.filter((group) => group !== undefined);
+  if (ranked[0].length > 1) {
     throw new SignatureError(
       SignatureErrorCode.LabelRequired,
       "An explicit label is required when multiple signatures share the highest-precedence algorithm"
     );
   }
-  return bestLabels[0];
+  return ranked;
 }
+
+class UnknownKey extends Error {}
 
 export async function verify<V extends WebBotVerifier>(
   request: Request | RequestDescriptor,
   options: VerifyOptions<V>
 ): Promise<VerifiedWebBotSignature<V>> {
   const algorithms = options.algorithms ?? DEFAULT_ALGORITHMS;
-  const label = options.label ?? selectLabel(request, algorithms);
   const now = seconds(options.now ?? new Date(), "now");
+  if (options.label !== undefined) {
+    return verifyLabel(request, options, algorithms, now, options.label);
+  }
+  const groups = rankLabels(request, algorithms);
+  if (groups === undefined) {
+    return verifyLabel(request, options, algorithms, now, undefined);
+  }
+  // A verifier may not know every key a signer uses, for example the
+  // ML-DSA-44 key of a request also signed with Ed25519. Move to the next
+  // signature only when the resolver returns `undefined` for its key. A
+  // resolver error, or any failure after a verifier was resolved, rejects the
+  // request, so a known key cannot be downgraded to a weaker one and an
+  // unreachable directory is not fetched again for the next signature.
+  let lastError: unknown;
+  for (const group of groups) {
+    if (group.length > 1) {
+      throw new SignatureError(
+        SignatureErrorCode.LabelRequired,
+        "An explicit label is required when multiple signatures share an algorithm"
+      );
+    }
+    const attempt = { unknownKey: false };
+    try {
+      return await verifyLabel(
+        request,
+        options,
+        algorithms,
+        now,
+        group[0],
+        attempt
+      );
+    } catch (error) {
+      if (!attempt.unknownKey) throw error;
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+async function verifyLabel<V extends WebBotVerifier>(
+  request: Request | RequestDescriptor,
+  options: VerifyOptions<V>,
+  algorithms: readonly WebBotAlgorithm[],
+  now: number,
+  label: string | undefined,
+  attempt: { unknownKey: boolean } = { unknownKey: false }
+): Promise<VerifiedWebBotSignature<V>> {
   let selected: UntrustedWebBotSignatureCandidate | undefined;
   const verified = await verifySignature(request, {
     label,
@@ -539,6 +591,10 @@ export async function verify<V extends WebBotVerifier>(
       const profile = profileCandidate(request, candidate);
       selected = profile;
       const verifier = await options.resolver(profile);
+      if (verifier === undefined) {
+        attempt.unknownKey = true;
+        throw new UnknownKey(`unknown key ${profile.keyid}`);
+      }
       if (verifier.keyid !== profile.keyid) {
         return policyError(
           "resolved verifier keyid does not match signed keyid"
