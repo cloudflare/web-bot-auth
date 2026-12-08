@@ -157,8 +157,16 @@ async function fetchSelfResource(
 
 async function fetchResource(uri: string, env: Env): Promise<Response> {
 	const url = new URL(uri);
-	if (url.protocol !== "https:" || url.username || url.password || url.hash) {
-		throw new Error("discovery requires HTTPS without credentials or fragment");
+	if (
+		url.protocol !== "https:" ||
+		url.port !== "" ||
+		url.username ||
+		url.password ||
+		url.hash
+	) {
+		throw new Error(
+			"discovery requires HTTPS without custom port, credentials, or fragment"
+		);
 	}
 	// Avoid same-zone Worker loopback (HTTP 522 in production) when discovering our own origin.
 	const local = await fetchSelfResource(url, env);
