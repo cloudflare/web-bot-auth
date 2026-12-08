@@ -6,6 +6,7 @@ use crate::keyring::Algorithm;
 
 /// Errors returned by a [`CryptoBackend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CryptoError {
     /// Algorithm is not supported by this backend.
     UnsupportedAlgorithm(Algorithm),
@@ -58,6 +59,7 @@ pub trait CryptoBackend {
 /// Prepared verifying key produced by `RustCrypto`.
 #[cfg(feature = "rust_crypto")]
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum RustCryptoKey {
     /// Prepared Ed25519 verifying key.
     Ed25519(ed25519_dalek::VerifyingKey),

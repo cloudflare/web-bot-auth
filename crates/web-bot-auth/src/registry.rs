@@ -4,6 +4,7 @@ use crate::keyring::JSONWebKeySet;
 
 /// Errors returned while parsing registry-related documents and headers.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RegistryError {
     /// Structured Fields parsing failed.
     StructuredFields(sfv::Error),
