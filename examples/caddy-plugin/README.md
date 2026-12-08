@@ -3,7 +3,7 @@
 ![GitHub License](https://img.shields.io/github/license/cloudflareresearch/web-bot-auth)
 ![GitHub Release](https://img.shields.io/github/v/release/cloudflareresearch/web-bot-auth)
 
-[Caddy plugin](https://caddyserver.com/docs/extending-caddy) extending Caddy configuration to allow for validation of web-bot-auth as defined in [draft-meunier-webbotauth-httpsig-protocol](https://datatracker.ietf.org/doc/draft-meunier-webbotauth-httpsig-protocol/).
+[Caddy plugin](https://caddyserver.com/docs/extending-caddy) extending Caddy configuration to allow for validation of web-bot-auth as defined in [draft-ietf-webbotauth-httpsig-protocol-01](https://datatracker.ietf.org/doc/html/draft-ietf-webbotauth-httpsig-protocol-01).
 
 ## Table of Contents
 

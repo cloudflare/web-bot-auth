@@ -57,14 +57,14 @@ impl UnsignedMessage for MyThing {
 }
 
 fn main() {
-    // Signing a message - private key pulled from https://datatracker.ietf.org/doc/draft-meunier-webbotauth-httpsig-protocol/
+    // Signing a message - private key pulled from https://datatracker.ietf.org/doc/html/draft-ietf-webbotauth-httpsig-protocol-01
     // and only for example purposes.
     let private_key = vec![
         0x9f, 0x83, 0x62, 0xf8, 0x7a, 0x48, 0x4a, 0x95, 0x4e, 0x6e, 0x74, 0x0c, 0x5b, 0x4c, 0x0e,
         0x84, 0x22, 0x91, 0x39, 0xa2, 0x0a, 0xa8, 0xab, 0x56, 0xff, 0x66, 0x58, 0x6f, 0x6a, 0x7d,
         0x29, 0xc5,
     ];
-    // sample keyid pulled from https://datatracker.ietf.org/doc/draft-meunier-webbotauth-httpsig-protocol/
+    // sample keyid pulled from https://datatracker.ietf.org/doc/html/draft-ietf-webbotauth-httpsig-protocol-01
     let signer = MessageSigner {
         keyid: "poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U".into(),
         nonce: "ZO3/XMEZjrvSnLtAP9M7jK0WGQf3J+pbmQRUpKDhF9/jsNCWqUh2sq+TH4WTX3/GpNoSZUa8eNWMKqxWp2/c2g==".into(),

@@ -87,7 +87,7 @@ func verifyProfile(label string) httpsig.VerifyProfile {
 		// The draft requires @authority or @target-uri; coversTarget checks for either,
 		// since RequiredFields would demand both.
 		RequiredFields: httpsig.Fields(),
-		// Section 5.2 of draft-ietf-webbotauth-httpsig-protocol-00
+		// Section 5.2 of draft-ietf-webbotauth-httpsig-protocol-01
 		RequiredMetadata:     []httpsig.Metadata{httpsig.MetaCreated, httpsig.MetaExpires, httpsig.MetaKeyID, httpsig.MetaTag},
 		DisallowedMetadata:   []httpsig.Metadata{},
 		CreatedValidDuration: time.Minute * 5, // Signatures must have been created within the last 5 minutes
