@@ -102,12 +102,7 @@ function getSignatureAgentCard(env: Env): SignatureAgentCard {
 		web_bot_auth: {
 			"expected-user-agent": "Mozilla/5.0 ExampleBot",
 			"rfc9309-product-token": "ExampleBot",
-			"rfc9309-compliance": [
-				"User-Agent",
-				"Allow",
-				"Disallow",
-				"Content-Usage",
-			],
+			"rfc9309-compliance": true,
 			trigger: "fetcher",
 			purpose: "example",
 			"rate-control": "429",

@@ -30,7 +30,7 @@ export interface JSONWebKeySet {
 export interface WebBotAuthMetadata {
   "expected-user-agent"?: string;
   "rfc9309-product-token"?: string;
-  "rfc9309-compliance"?: boolean | string[];
+  "rfc9309-compliance"?: boolean;
   trigger?: "fetcher" | "crawler";
   purpose?: string;
   "targeted-content"?: string;
@@ -127,21 +127,14 @@ function jwksValue(value: unknown): JSONWebKeySet | undefined {
   return { keys };
 }
 
-function rfc9309ComplianceValue(
-  value: unknown
-): boolean | string[] | undefined {
-  if (value === undefined || typeof value === "boolean") {
-    return value;
+function booleanValue(value: unknown, field: string): boolean | undefined {
+  if (value === undefined) {
+    return undefined;
   }
-  if (
-    Array.isArray(value) &&
-    value.every((entry) => typeof entry === "string")
-  ) {
-    return [...value];
+  if (typeof value !== "boolean") {
+    throw new Error(`${field} must be a boolean`);
   }
-  throw new Error(
-    "rfc9309-compliance must be a boolean or an array of strings"
-  );
+  return value;
 }
 
 function triggerValue(value: unknown): "fetcher" | "crawler" | undefined {
@@ -274,7 +267,10 @@ function webBotAuthValue(value: unknown): WebBotAuthMetadata | undefined {
       value["rfc9309-product-token"],
       "rfc9309-product-token"
     ),
-    "rfc9309-compliance": rfc9309ComplianceValue(value["rfc9309-compliance"]),
+    "rfc9309-compliance": booleanValue(
+      value["rfc9309-compliance"],
+      "rfc9309-compliance"
+    ),
     trigger: triggerValue(value.trigger),
     purpose: stringValue(value.purpose, "purpose"),
     "targeted-content": stringValue(
