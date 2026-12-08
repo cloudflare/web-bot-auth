@@ -369,6 +369,40 @@ describe("createSignature", () => {
     ).rejects.toMatchObject({ code: SignatureErrorCode.UnsupportedFeature });
   });
 
+  it("rejects a covered non-ASCII field on a Fetch Request", async () => {
+    const headers = new Headers();
+    headers.append("x-agent", "caf\u00e9");
+    await expect(
+      signed(new Request("https://example.com/path", { headers }), [
+        "@authority",
+        "x-agent",
+      ])
+    ).rejects.toMatchObject({
+      code: SignatureErrorCode.MalformedField,
+      message: "Field x-agent is not ASCII field content",
+    });
+  });
+
+  it("ignores non-ASCII content in fields the signature does not cover", async () => {
+    const withAgent: RequestDescriptor = {
+      ...request,
+      fields: [
+        ...request.fields,
+        { name: "User-Agent", value: "Bot caf\u00e9" },
+      ],
+    };
+    const { fields, base } = await signed(withAgent, ["@authority"]);
+    await expect(
+      verifySignature(descriptorWithSignature(withAgent, fields), {
+        policy: permittedPolicy,
+        resolveVerifier: () => verifierFor(base),
+      })
+    ).resolves.toMatchObject({ label: "sig1" });
+    await expect(signed(withAgent, ["user-agent"])).rejects.toMatchObject({
+      code: SignatureErrorCode.MalformedField,
+    });
+  });
+
   it("rejects descriptor injection and invalid status values", async () => {
     await expect(
       createSignature(

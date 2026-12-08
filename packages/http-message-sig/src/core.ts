@@ -314,9 +314,10 @@ function copyFields(
       if (!fieldNamePattern.test(name)) {
         fail(SignatureErrorCode.MalformedField, `Invalid field name ${name}`);
       }
-      const normalized = normalizeFieldValue(value);
-      validateAscii(normalized, `Field ${name}`);
-      return Object.freeze({ name: name.toLowerCase(), value: normalized });
+      return Object.freeze({
+        name: name.toLowerCase(),
+        value: normalizeFieldValue(value),
+      });
     })
   );
 }
@@ -419,7 +420,13 @@ function extractField(
   const source = trailers ? snapshot.trailers : snapshot.fields;
   const values: string[] = [];
   for (const field of source) {
-    if (field.name === name) values.push(normalizeFieldValue(field.value));
+    if (field.name !== name) continue;
+    const value = normalizeFieldValue(field.value);
+    // RFC 9421, Section 2.5: the signature base is ASCII. Checked here so it
+    // applies to covered fields only, and to Fetch messages and descriptors
+    // alike.
+    validateAscii(value, `Field ${name}`);
+    values.push(value);
   }
   if (values.length === 0) {
     return fail(SignatureErrorCode.MissingField, `Missing field ${name}`);
