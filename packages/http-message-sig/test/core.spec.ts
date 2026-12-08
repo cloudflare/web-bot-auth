@@ -331,11 +331,11 @@ describe("createSignature", () => {
 
   it("derives a re-encoded @query-param value", async () => {
     const { base } = await signed(
-      { ...request, targetUri: "https://example.com/path?a=1&b+c=x+y%21" },
+      { ...request, targetUri: "https://example.com/path?a=1&b+c=x+y%21~*" },
       [component("@query-param", { name: "b%20c" })]
     );
     expect(new TextDecoder().decode(base)).toContain(
-      '"@query-param";name="b%20c": x%20y%21\n'
+      '"@query-param";name="b%20c": x%20y%21~%2A\n'
     );
   });
 
