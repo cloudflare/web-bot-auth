@@ -122,10 +122,8 @@ export interface VerifiedWebBotSignature<
 
 export interface VerifyOptions<V extends WebBotVerifier = WebBotVerifier> {
   /**
-   * Return the verifier for `candidate.keyid`, or `undefined` when the key is
-   * not known. Without a `label`, `verify` moves to the next signature only on
-   * `undefined`. A thrown error, such as a failed directory fetch, rejects the
-   * request without trying another signature.
+   * Return the verifier for `candidate.keyid`, or `undefined` if unknown.
+   * Without `label`, `verify` tries the next signature only on `undefined`.
    */
   readonly resolver: (
     candidate: UntrustedWebBotSignatureCandidate
@@ -451,9 +449,6 @@ export function listSignatures(
   return Object.freeze(entries);
 }
 
-// Labels of the web-bot-auth signatures the verifier may try, grouped by
-// algorithm precedence, most preferred first. A group with more than one label
-// is ambiguous. `undefined` leaves label selection to verifySignature.
 function rankLabels(
   request: Request | RequestDescriptor,
   algorithms: readonly WebBotAlgorithm[]
@@ -521,8 +516,6 @@ function rankLabels(
   return ranked;
 }
 
-class UnknownKey extends Error {}
-
 export async function verify<V extends WebBotVerifier>(
   request: Request | RequestDescriptor,
   options: VerifyOptions<V>
@@ -536,12 +529,9 @@ export async function verify<V extends WebBotVerifier>(
   if (groups === undefined) {
     return verifyLabel(request, options, algorithms, now, undefined);
   }
-  // A verifier may not know every key a signer uses, for example the
-  // ML-DSA-44 key of a request also signed with Ed25519. Move to the next
-  // signature only when the resolver returns `undefined` for its key. A
-  // resolver error, or any failure after a verifier was resolved, rejects the
-  // request, so a known key cannot be downgraded to a weaker one and an
-  // unreachable directory is not fetched again for the next signature.
+  if (groups.length === 1 && groups[0].length === 1) {
+    return verifyLabel(request, options, algorithms, now, groups[0][0]);
+  }
   let lastError: unknown;
   for (const group of groups) {
     if (group.length > 1) {
@@ -593,7 +583,7 @@ async function verifyLabel<V extends WebBotVerifier>(
       const verifier = await options.resolver(profile);
       if (verifier === undefined) {
         attempt.unknownKey = true;
-        throw new UnknownKey(`unknown key ${profile.keyid}`);
+        throw new Error(`unknown key ${profile.keyid}`);
       }
       if (verifier.keyid !== profile.keyid) {
         return policyError(

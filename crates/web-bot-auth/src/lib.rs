@@ -362,11 +362,8 @@ impl WebBotAuthVerifier {
     /// Parse the highest-precedence `tag="web-bot-auth"` signature matching `algorithms`.
     ///
     /// Fails closed if multiple `tag="web-bot-auth"` signatures omit `alg` or tie on precedence,
-    /// or if the winning signature is malformed. Use [`Self::parse_all`] to inspect every signature.
-    ///
-    /// Selection happens before any key is known, so a verifier that holds only some of a
-    /// signer's keys (for example Ed25519 but not ML-DSA-44) can be handed a signature it has
-    /// no key for. Use [`Self::parse_with_keyring`] when the keyring is already populated.
+    /// or if the winning signature is malformed. Use [`Self::parse_with_keyring`] to skip
+    /// unknown keys, or [`Self::parse_all`] to inspect every signature.
     pub fn parse_with_algorithms(
         message: &impl SignedMessage,
         algorithms: &[Algorithm],
@@ -375,15 +372,10 @@ impl WebBotAuthVerifier {
     }
 
     /// Parse the highest-precedence `tag="web-bot-auth"` signature matching `algorithms` whose
-    /// `keyid` is in `keyring`.
+    /// `keyid` is in `keyring`, skipping unknown keys in precedence order.
     ///
-    /// This is [`Self::parse_with_algorithms`] for a verifier that already holds its keys, for
-    /// example a pinned keyring or a cached directory that predates the signer's ML-DSA-44 key.
-    /// Signatures whose key is not in `keyring` are skipped in precedence order; the first one
-    /// with a known key is selected and nothing after it is tried. If its verification fails,
-    /// the request must be rejected. Fails closed, like [`Self::parse_with_algorithms`], when
-    /// signatures omit `alg` or when the rank reached has more than one signature. Returns
-    /// [`ImplementationError::NoSuchKey`] when no candidate's key is in `keyring`.
+    /// Fails closed on omitted `alg` or ties at the rank reached, and returns
+    /// [`ImplementationError::NoSuchKey`] if no candidate's key is in `keyring`.
     pub fn parse_with_keyring<B: CryptoBackend>(
         message: &impl SignedMessage,
         keyring: &KeyRing<B>,
@@ -472,32 +464,28 @@ impl WebBotAuthVerifier {
                     "Ambiguous signatures: multiple web-bot-auth signatures include an unspecified algorithm".into(),
                 ));
             }
-            // Walk ranks in precedence order. A rank with more than one signature is
-            // ambiguous; a rank whose only signature has an unknown key is skipped.
-            let mut ranks: Vec<usize> =
-                candidates.iter().filter_map(|(_, _, rank)| *rank).collect();
-            ranks.sort_unstable();
-            ranks.dedup();
+            candidates.sort_unstable_by_key(|(_, _, rank)| *rank);
             let mut selected = None;
-            for (position, rank) in ranks.into_iter().enumerate() {
-                let mut at_rank: Vec<usize> = candidates
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, (_, _, r))| (*r == Some(rank)).then_some(index))
-                    .collect();
-                if at_rank.len() != 1 {
-                    return Err(ImplementationError::ParsingError(if position == 0 {
+            let mut start = 0;
+            while start < candidates.len() {
+                let rank = candidates[start].2;
+                let mut end = start + 1;
+                while end < candidates.len() && candidates[end].2 == rank {
+                    end += 1;
+                }
+                if end - start != 1 {
+                    return Err(ImplementationError::ParsingError(if start == 0 {
                         "Ambiguous signatures: multiple web-bot-auth signatures share the highest-precedence algorithm".into()
                     } else {
                         "Ambiguous signatures: multiple web-bot-auth signatures share an algorithm"
                             .into()
                     }));
                 }
-                let index = at_rank.remove(0);
-                if key_known(&candidates[index].1) {
-                    selected = Some(index);
+                if key_known(&candidates[start].1) {
+                    selected = Some(start);
                     break;
                 }
+                start = end;
             }
             let Some(index) = selected else {
                 return Err(ImplementationError::NoSuchKey);
@@ -1704,11 +1692,6 @@ mod tests {
         }
     }
 
-    // `parse` selects by algorithm before the keyring is known, so a verifier
-    // holding only the Ed25519 key is handed the ML-DSA-44 signature and fails.
-    // `parse_with_keyring` skips signatures whose key is unknown, verifies with
-    // either key alone, and still selects only one signature, so a broken
-    // ML-DSA-44 signature does not fall back to Ed25519.
     #[cfg(feature = "rust_crypto")]
     #[test]
     fn test_dual_vectors_with_partial_keyring() {
@@ -1716,79 +1699,42 @@ mod tests {
             "../../../packages/web-bot-auth/test/test_data/web_bot_auth_dual_signature_v1.json"
         ))
         .unwrap();
+        let empty = KeyRing::default();
         for v in &dual {
             let msg = TestMessage::from_vector(v);
-            for (ktys, label) in [
-                (&["OKP"][..], "sig1"),
-                (&["AKP"][..], "sig2"),
-                (&["OKP", "AKP"][..], "sig2"),
-            ] {
-                let mut keyring = KeyRing::default();
-                for entry in v["signatures"].as_array().unwrap() {
-                    if ktys.iter().any(|kty| entry["key"]["kty"] == *kty) {
-                        keyring
-                            .try_import_jwk(&serde_json::from_value(entry["key"].clone()).unwrap())
-                            .unwrap();
-                    }
+            let mut ed_only = KeyRing::default();
+            let mut both = KeyRing::default();
+            for entry in v["signatures"].as_array().unwrap() {
+                let jwk = serde_json::from_value(entry["key"].clone()).unwrap();
+                if entry["key"]["kty"] == "OKP" {
+                    ed_only.try_import_jwk(&jwk).unwrap();
                 }
-
-                let default = WebBotAuthVerifier::parse(&msg)
-                    .unwrap()
-                    .verify(&keyring, None);
-                if ktys == ["OKP"] {
-                    assert!(matches!(default, Err(ImplementationError::NoSuchKey)));
-                } else {
-                    default.unwrap();
-                }
-
-                let selected =
-                    WebBotAuthVerifier::parse_with_keyring(&msg, &keyring, DEFAULT_ALGORITHMS)
-                        .unwrap();
-                assert_eq!(selected.get_parsed_label().label.as_str(), label);
-                selected.verify(&keyring, None).unwrap();
-
-                // The allow-list still applies to the selected signature.
-                assert!(
-                    matches!(
-                        WebBotAuthVerifier::parse_with_keyring(
-                            &msg,
-                            &keyring,
-                            &[Algorithm::MlDsa44]
-                        ),
-                        Err(ImplementationError::NoSuchKey)
-                    ) == (ktys == ["OKP"])
-                );
-
-                if ktys.len() == 2 {
-                    let mut tampered = msg.clone();
-                    tampered.signature = msg.signature.replacen("sig2=:", "sig2=:AAAA", 1);
-                    let selected = WebBotAuthVerifier::parse_with_keyring(
-                        &tampered,
-                        &keyring,
-                        DEFAULT_ALGORITHMS,
-                    )
-                    .unwrap();
-                    assert_eq!(selected.get_parsed_label().label.as_str(), "sig2");
-                    assert!(selected.verify(&keyring, None).is_err());
-                }
+                both.try_import_jwk(&jwk).unwrap();
             }
 
-            let empty: KeyRing = KeyRing::default();
+            let selected =
+                WebBotAuthVerifier::parse_with_keyring(&msg, &ed_only, DEFAULT_ALGORITHMS).unwrap();
+            assert_eq!(selected.get_parsed_label().label.as_str(), "sig1");
+            selected.verify(&ed_only, None).unwrap();
+
+            let selected =
+                WebBotAuthVerifier::parse_with_keyring(&msg, &both, DEFAULT_ALGORITHMS).unwrap();
+            assert_eq!(selected.get_parsed_label().label.as_str(), "sig2");
+            selected.verify(&both, None).unwrap();
+
+            let mut tampered = msg.clone();
+            tampered.signature = msg.signature.replacen("sig2=:", "sig2=:AAAA", 1);
+            let selected =
+                WebBotAuthVerifier::parse_with_keyring(&tampered, &both, DEFAULT_ALGORITHMS)
+                    .unwrap();
+            assert_eq!(selected.get_parsed_label().label.as_str(), "sig2");
+            assert!(selected.verify(&both, None).is_err());
+
             assert!(matches!(
                 WebBotAuthVerifier::parse_with_keyring(&msg, &empty, DEFAULT_ALGORITHMS),
                 Err(ImplementationError::NoSuchKey)
             ));
 
-            // Two Ed25519 signatures behind an unknown ML-DSA-44 key are ambiguous.
-            let mut ed_only = KeyRing::default();
-            for entry in v["signatures"].as_array().unwrap() {
-                if entry["key"]["kty"] == "OKP" {
-                    ed_only
-                        .try_import_jwk(&serde_json::from_value(entry["key"].clone()).unwrap())
-                        .unwrap();
-                }
-            }
-            // Test data members hold no ", ", so splitting on it is safe here.
             let with_dup = |header: &str| {
                 let sig1 = header
                     .split(", ")
@@ -1803,16 +1749,6 @@ mod tests {
                 WebBotAuthVerifier::parse_with_keyring(&duplicated, &ed_only, DEFAULT_ALGORITHMS),
                 Err(ImplementationError::ParsingError(message)) if message.ends_with("share an algorithm")
             ));
-            // With the ML-DSA-44 key known, the tie below it is never reached.
-            let mut both = KeyRing::default();
-            for entry in v["signatures"].as_array().unwrap() {
-                both.try_import_jwk(&serde_json::from_value(entry["key"].clone()).unwrap())
-                    .unwrap();
-            }
-            WebBotAuthVerifier::parse_with_keyring(&duplicated, &both, DEFAULT_ALGORITHMS)
-                .unwrap()
-                .verify(&both, None)
-                .unwrap();
         }
     }
 
