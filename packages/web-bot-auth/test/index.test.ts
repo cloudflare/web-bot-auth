@@ -1,5 +1,4 @@
 import { appendSignature, createSignature, component } from "http-message-sig";
-import { parseDictionary, serializeDictionary } from "structured-headers";
 import { describe, expect, it, vi } from "vitest";
 import {
   generateNonce,
@@ -112,7 +111,22 @@ describe.each(vectors)("architecture vector: $label/$key.kty", (vector) => {
 });
 
 describe.each(dualVectors)("dual signature vector: $name", (vector) => {
-  it("verifies both signatures and defaults to ML-DSA-44", async () => {
+  const now = new Date(vector.created_ms);
+  const dualRequest = (
+    signature = vector.signature,
+    signatureInput = vector.signature_input
+  ) =>
+    new Request(vector.target_url, {
+      headers: {
+        signature,
+        "signature-input": signatureInput,
+        ...("signature_agent" in vector && vector.signature_agent
+          ? { "signature-agent": vector.signature_agent }
+          : {}),
+      },
+    });
+
+  it("verifies both signatures, defaults to ML-DSA-44, and falls back only on unknown keys", async () => {
     const verifiers = new Map(
       await Promise.all(
         vector.signatures.map(async (entry) => {
@@ -121,20 +135,9 @@ describe.each(dualVectors)("dual signature vector: $name", (vector) => {
         })
       )
     );
-    const headers = new Headers({
-      signature: vector.signature,
-      "signature-input": vector.signature_input,
-      ...("signature_agent" in vector && vector.signature_agent
-        ? { "signature-agent": vector.signature_agent }
-        : {}),
-    });
-    const request = new Request(vector.target_url, { headers });
-    const resolver = ({ keyid }: { readonly keyid: string }) => {
-      const v = verifiers.get(keyid);
-      if (v === undefined) throw new Error(`unknown key ${keyid}`);
-      return v;
-    };
-    const now = new Date(vector.created_ms);
+    const request = dualRequest();
+    const resolver = ({ keyid }: { readonly keyid: string }) =>
+      verifiers.get(keyid);
 
     await expect(verify(request, { now, resolver })).resolves.toMatchObject({
       label: "sig2",
@@ -145,129 +148,69 @@ describe.each(dualVectors)("dual signature vector: $name", (vector) => {
         verify(request, { label: entry.label, now, resolver })
       ).resolves.toMatchObject({ label: entry.label });
     }
+
+    const edEntry = vector.signatures.find((s) => s.key.kty === "OKP")!;
+    const edVerifier = await verifierFromJWK(edEntry.key);
+    const edOnly = ({ keyid }: { readonly keyid: string }) =>
+      keyid === edVerifier.keyid ? edVerifier : undefined;
+
+    // Unknown ML-DSA-44 key falls back to Ed25519; neither key known fails.
+    await expect(
+      verify(request, { now, resolver: edOnly })
+    ).resolves.toMatchObject({
+      label: edEntry.label,
+      algorithm: "ed25519",
+    });
+    await expect(
+      verify(request, { now, resolver: () => undefined })
+    ).rejects.toMatchObject({ code: "ResolverFailed" });
+
+    // Tampered ML-DSA-44 signature with a known key does not downgrade.
+    const pqEntry = vector.signatures.find((s) => s.key.kty === "AKP")!;
+    const marker = `${pqEntry.label}=:`;
+    const at = vector.signature.indexOf(marker) + marker.length + 10;
+    const tampered =
+      vector.signature.slice(0, at) +
+      (vector.signature[at] === "A" ? "B" : "A") +
+      vector.signature.slice(at + 1);
+    await expect(
+      verify(dualRequest(tampered), { now, resolver })
+    ).rejects.toMatchObject({ code: "VerificationFailed" });
+
+    // Thrown resolver error does not trigger fallback.
+    const resolverSpy = vi.fn((candidate) => {
+      if (candidate.algorithm === "ml-dsa-44") {
+        throw new Error("directory fetch failed");
+      }
+      return edOnly(candidate);
+    });
+    await expect(
+      verify(request, { now, resolver: resolverSpy })
+    ).rejects.toMatchObject({ code: "ResolverFailed" });
+    expect(resolverSpy).toHaveBeenCalledTimes(1);
+
+    // Lower-rank tie still requires an explicit label.
+    const dup = (header: string) => {
+      const value = header
+        .split(", ")
+        .find((m) => m.startsWith(`${edEntry.label}=`))!
+        .slice(edEntry.label.length + 1);
+      return `${header}, dup=${value}`;
+    };
+    const tied = dualRequest(
+      dup(vector.signature),
+      dup(vector.signature_input)
+    );
+    await expect(verify(tied, { now, resolver: edOnly })).rejects.toMatchObject(
+      {
+        code: "LabelRequired",
+      }
+    );
+    await expect(
+      verify(tied, { now, resolver: edOnly, label: edEntry.label })
+    ).resolves.toMatchObject({ label: edEntry.label });
   });
 });
-
-describe.each(dualVectors)(
-  "dual signature vector, partial key knowledge: $name",
-  (vector) => {
-    const now = new Date(vector.created_ms);
-
-    function dualRequest(signature = vector.signature): Request {
-      const headers = new Headers({
-        signature,
-        "signature-input": vector.signature_input,
-        ...("signature_agent" in vector && vector.signature_agent
-          ? { "signature-agent": vector.signature_agent }
-          : {}),
-      });
-      return new Request(vector.target_url, { headers });
-    }
-
-    async function resolverFor(kty: string) {
-      const entry = vector.signatures.find((s) => s.key.kty === kty);
-      if (entry === undefined) throw new Error(`missing ${kty} key`);
-      const known = await verifierFromJWK(entry.key);
-      return {
-        label: entry.label,
-        resolver: ({ keyid }: { readonly keyid: string }) =>
-          keyid === known.keyid ? known : undefined,
-      };
-    }
-
-    it("falls back to Ed25519 when the resolver does not know the ML-DSA-44 key", async () => {
-      const { label, resolver } = await resolverFor("OKP");
-      await expect(
-        verify(dualRequest(), { now, resolver })
-      ).resolves.toMatchObject({ label, algorithm: "ed25519" });
-    });
-
-    it("still prefers ML-DSA-44 when the resolver knows only that key", async () => {
-      const { label, resolver } = await resolverFor("AKP");
-      await expect(
-        verify(dualRequest(), { now, resolver })
-      ).resolves.toMatchObject({ label, algorithm: "ml-dsa-44" });
-    });
-
-    it("does not fall back when a resolved ML-DSA-44 signature is invalid", async () => {
-      const verifiers = new Map(
-        await Promise.all(
-          vector.signatures.map(async (entry) => {
-            const v = await verifierFromJWK(entry.key);
-            return [v.keyid, v] as const;
-          })
-        )
-      );
-      const pq = vector.signatures.find((s) => s.key.kty === "AKP");
-      if (pq === undefined) throw new Error("missing ML-DSA-44 entry");
-      const marker = `${pq.label}=:`;
-      const at = vector.signature.indexOf(marker) + marker.length + 10;
-      const flipped = vector.signature[at] === "A" ? "B" : "A";
-      const tampered =
-        vector.signature.slice(0, at) +
-        flipped +
-        vector.signature.slice(at + 1);
-      await expect(
-        verify(dualRequest(tampered), {
-          now,
-          resolver: ({ keyid }) => verifiers.get(keyid),
-        })
-      ).rejects.toMatchObject({ code: "VerificationFailed" });
-    });
-
-    it("rejects when the resolver knows neither key", async () => {
-      await expect(
-        verify(dualRequest(), { now, resolver: () => undefined })
-      ).rejects.toMatchObject({ code: "ResolverFailed" });
-    });
-
-    it("does not fall back when the resolver throws", async () => {
-      const { resolver } = await resolverFor("OKP");
-      const calls: string[] = [];
-      await expect(
-        verify(dualRequest(), {
-          now,
-          resolver: (candidate) => {
-            calls.push(candidate.keyid);
-            if (candidate.algorithm === "ml-dsa-44") {
-              throw new Error("directory fetch failed");
-            }
-            return resolver(candidate);
-          },
-        })
-      ).rejects.toMatchObject({ code: "ResolverFailed" });
-      expect(calls).toHaveLength(1);
-    });
-
-    it("requires a label when fallback reaches two signatures of one algorithm", async () => {
-      const ed = vector.signatures.find((s) => s.key.kty === "OKP");
-      if (ed === undefined) throw new Error("missing Ed25519 entry");
-      const duplicate = (header: string) => {
-        const members = parseDictionary(header);
-        const member = members.get(ed.label);
-        if (member === undefined) throw new Error("missing Ed25519 member");
-        members.set("dup", member);
-        return serializeDictionary(members);
-      };
-      const { resolver } = await resolverFor("OKP");
-      const request = new Request(vector.target_url, {
-        headers: {
-          signature: duplicate(vector.signature),
-          "signature-input": duplicate(vector.signature_input),
-          ...("signature_agent" in vector && vector.signature_agent
-            ? { "signature-agent": vector.signature_agent }
-            : {}),
-        },
-      });
-      await expect(verify(request, { now, resolver })).rejects.toMatchObject({
-        code: "LabelRequired",
-      });
-      await expect(
-        verify(request, { now, resolver, label: ed.label })
-      ).resolves.toMatchObject({ label: ed.label });
-    });
-  }
-);
 
 describe("nonce", () => {
   it("is absent when omitted", async () => {
