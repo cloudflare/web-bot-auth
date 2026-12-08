@@ -557,6 +557,9 @@ impl WebBotAuthVerifier {
 
     /// Obtain list of Signature-Agents parsed and ready. This method is ideal for populating
     /// a keyring ahead of time at your discretion.
+    ///
+    /// When verifying requests from multiple operators, scope each [`KeyRing`] to its
+    /// `Signature-Agent` origin rather than pooling keys across operators into a single keyring.
     pub fn get_signature_agents(&self) -> &Vec<SignatureAgentLink> {
         &self.parsed_directories
     }
