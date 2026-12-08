@@ -99,15 +99,19 @@ impl SignedMessage for SignedDirectory<'_> {
                 vec![]
             }
             CoveredComponent::HTTP(HTTPField { name, .. }) => {
-                if let Some(header) = self.headers.get(name)
-                    && let Ok(value) = header.to_str()
-                {
+                let mut values = Vec::new();
+                for header in self.headers.get_all(name) {
+                    let Ok(value) = header.to_str() else {
+                        debug!("Non-UTF-8 value for header {:?}", name);
+                        return vec![];
+                    };
                     debug!("Found {} for header {}", value, name);
-                    return vec![String::from(value)];
+                    values.push(String::from(value));
                 }
-
-                debug!("No value for header {:?} found", name);
-                vec![]
+                if values.is_empty() {
+                    debug!("No value for header {:?} found", name);
+                }
+                values
             }
             _ => vec![],
         }
@@ -163,13 +167,17 @@ fn parse_jwks(body: &[u8], well_known: bool) -> Result<JSONWebKeySet, String> {
 
 impl SignedDirectory<'_> {
     fn verify(&self, body: &[u8], keyid: &str, keyring: &KeyRing) -> Result<(), String> {
-        let digests = self
+        let digest_lines = self
             .headers
-            .get("content-digest")
-            .ok_or("missing Content-Digest")?
-            .to_str()
-            .map_err(|e| e.to_string())?;
-        let dictionary = sfv::Parser::new(digests)
+            .get_all("content-digest")
+            .iter()
+            .map(|v| v.to_str().map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if digest_lines.is_empty() {
+            return Err("missing Content-Digest".into());
+        }
+        let digests = digest_lines.join(", ");
+        let dictionary = sfv::Parser::new(&digests)
             .parse_dictionary::<sfv::Dictionary>()
             .map_err(|e| e.to_string())?;
         let Some(sfv::ListEntry::Item(sfv::Item {
@@ -610,6 +618,35 @@ mod tests {
                 assert!(directory.verify(b"altered body", &keyid, &keyring).is_err());
             }
             let first_keyid = keys.keys[0].b64_thumbprint();
+
+            let mut conflicting_digest = headers.clone();
+            conflicting_digest.append(
+                "content-digest",
+                "sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:"
+                    .parse()
+                    .unwrap(),
+            );
+            assert!(
+                SignedDirectory {
+                    headers: &conflicting_digest,
+                    authority: "signature-agent.test".into()
+                }
+                .verify(body, &first_keyid, &keyring)
+                .is_err()
+            );
+
+            let mut duplicate_sig_input = headers.clone();
+            let existing_input = headers.get("signature-input").unwrap().clone();
+            duplicate_sig_input.append("signature-input", existing_input);
+            assert!(
+                SignedDirectory {
+                    headers: &duplicate_sig_input,
+                    authority: "signature-agent.test".into()
+                }
+                .verify(body, &first_keyid, &keyring)
+                .is_err()
+            );
+
             headers.remove("Signature");
             assert!(
                 SignedDirectory {

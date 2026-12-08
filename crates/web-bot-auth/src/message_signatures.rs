@@ -526,26 +526,19 @@ fn parse_signature_dictionary(
     message: &impl SignedMessage,
     field: &str,
 ) -> Result<sfv::Dictionary, ImplementationError> {
-    let (dictionary, labels) = message
-        .lookup_component(&CoveredComponent::HTTP(HTTPField {
-            name: field.to_ascii_lowercase(),
-            parameters: components::HTTPFieldParametersSet(vec![]),
-        }))
-        .into_iter()
-        .filter_map(|value| {
-            sfv::Parser::new(&value)
-                .parse_dictionary_with_visitor(CountingDictionary::default())
-                .ok()
-        })
-        .reduce(|(mut acc, count), (dictionary, more)| {
-            acc.extend(dictionary);
-            (acc, count + more)
-        })
-        .ok_or_else(|| {
-            ImplementationError::ParsingError(format!(
-                "No validly-formatted `{field}` headers found"
-            ))
-        })?;
+    let values = message.lookup_component(&CoveredComponent::HTTP(HTTPField {
+        name: field.to_ascii_lowercase(),
+        parameters: components::HTTPFieldParametersSet(vec![]),
+    }));
+    if values.is_empty() {
+        return Err(ImplementationError::ParsingError(format!(
+            "No `{field}` headers found"
+        )));
+    }
+    let combined = values.join(", ");
+    let (dictionary, labels) = sfv::Parser::new(&combined)
+        .parse_dictionary_with_visitor(CountingDictionary::default())
+        .map_err(|e| ImplementationError::ParsingError(format!("Invalid `{field}` header: {e}")))?;
     if dictionary.len() != labels {
         return Err(ImplementationError::ParsingError(format!(
             "duplicate label in `{field}`"
@@ -1157,6 +1150,46 @@ mod tests {
         assert_eq!(
             base,
             "\"@path\": /%7Esmith\n\"@query\": ?baz=bat%7Eman\n\"@signature-params\": (\"@path\" \"@query\")"
+        );
+    }
+
+    #[test]
+    fn parse_signature_dictionary_fails_closed_on_malformed_or_duplicate_lines() {
+        struct MultiLineMessage(Vec<&'static str>);
+        impl SignedMessage for MultiLineMessage {
+            fn lookup_component(&self, component: &CoveredComponent) -> Vec<String> {
+                match component {
+                    CoveredComponent::HTTP(HTTPField { name, .. }) if name == "signature-input" => {
+                        self.0.iter().map(|s| (*s).to_string()).collect()
+                    }
+                    _ => vec![],
+                }
+            }
+        }
+
+        let valid_a = r#"sig1=("@authority");created=1735689600"#;
+        let valid_b = r#"sig2=("@authority");created=1735689600"#;
+
+        let merged = parse_signature_dictionary(
+            &MultiLineMessage(vec![valid_a, valid_b]),
+            "Signature-Input",
+        )
+        .unwrap();
+        assert_eq!(merged.len(), 2);
+
+        assert!(
+            parse_signature_dictionary(
+                &MultiLineMessage(vec![valid_a, "!!!invalid!!!"]),
+                "Signature-Input"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_signature_dictionary(
+                &MultiLineMessage(vec![valid_a, valid_a]),
+                "Signature-Input"
+            )
+            .is_err()
         );
     }
 }
