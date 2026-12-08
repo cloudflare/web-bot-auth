@@ -91,6 +91,29 @@ impl IntoIterator for SignatureAgentHeader {
     }
 }
 
+/// Value of `rfc9309-compliance` in Web Bot Auth card metadata.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Rfc9309Compliance {
+    /// Compliance claim per draft-meunier-webbotauth-registry-04.
+    Claimed(bool),
+    /// Legacy list of supported robots.txt directives.
+    Directives(Vec<String>),
+}
+
+fn deserialize_rfc9309_compliance<'de, D>(
+    deserializer: D,
+) -> Result<Option<Rfc9309Compliance>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Rfc9309Compliance::deserialize(deserializer)
+        .map(Some)
+        .map_err(|_| {
+            serde::de::Error::custom("rfc9309-compliance must be a boolean or an array of strings")
+        })
+}
+
 /// Web Bot Auth-specific card metadata.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WebBotAuthMetadata {
@@ -106,9 +129,14 @@ pub struct WebBotAuthMetadata {
         skip_serializing_if = "Option::is_none"
     )]
     pub rfc9309_product_token: Option<String>,
-    /// robots.txt directives supported by the agent.
-    #[serde(rename = "rfc9309-compliance", skip_serializing_if = "Option::is_none")]
-    pub rfc9309_compliance: Option<Vec<String>>,
+    /// Whether the agent claims RFC 9309 compliance, or a legacy list of directives.
+    #[serde(
+        rename = "rfc9309-compliance",
+        default,
+        deserialize_with = "deserialize_rfc9309_compliance",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rfc9309_compliance: Option<Rfc9309Compliance>,
     /// Agent trigger mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger: Option<String>,
