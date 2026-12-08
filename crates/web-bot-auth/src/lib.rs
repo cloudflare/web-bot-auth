@@ -45,6 +45,7 @@ pub const DEFAULT_ALGORITHMS: &[Algorithm] = &[Algorithm::MlDsa44, Algorithm::Ed
 
 /// Errors that may be thrown by this module.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ImplementationError {
     /// Errors that arise from invalid conversions from
     /// parsed structs back into structured field values,
@@ -138,6 +139,7 @@ impl core::error::Error for ImplementationError {
 
 /// Errors thrown when verifying a Web Bot Auth-signed message specifically.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum WebBotAuthError {
     /// Thrown when the signature is detected to be expired, using the `expires`
     /// and `created` parameters.

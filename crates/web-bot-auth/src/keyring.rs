@@ -14,6 +14,7 @@ const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1312;
 /// Errors that may be thrown by this module
 /// when importing a JWK key.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum KeyringError {
     /// JWK key specified an unsupported algorithm
     UnsupportedAlgorithm,
@@ -29,6 +30,7 @@ pub enum KeyringError {
 
 /// Errors that may occur when modifying a keyring.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum OperationError {
     /// The old key is not present.
     KeyNotPresent,
@@ -42,6 +44,7 @@ pub type PublicKey = Vec<u8>;
 /// Subset of [HTTP signature algorithm](https://www.iana.org/assignments/http-message-signature/http-message-signature.xhtml)
 /// implemented in this module. In the future, we may support more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Algorithm {
     /// [The `ed25519` algorithm](https://www.rfc-editor.org/rfc/rfc9421#name-eddsa-using-curve-edwards25)
     Ed25519,
@@ -96,6 +99,7 @@ impl std::fmt::Display for Algorithm {
 /// [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html).
 #[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kty")]
+#[non_exhaustive]
 pub enum Thumbprintable {
     /// An Algorithm Key Pair (RFC 9964), supporting ML-DSA keys
     AKP {
