@@ -501,31 +501,32 @@ function requestTarget(
   });
 }
 
-// URLSearchParams writes spaces as "+", not %20 (RFC 9421, Section 2.2.8).
 function encodeQueryParam(value: string): string {
-  return new URLSearchParams([["", value]])
-    .toString()
-    .slice(1)
-    .replace(/\+/g, "%20");
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`
+  );
 }
 
 function extractQueryParam(query: string, name: string | undefined): string {
-  const values = [...new URLSearchParams(query)]
-    .filter(([key]) => encodeQueryParam(key) === name)
-    .map(([, value]) => encodeQueryParam(value));
-  if (values.length === 0) {
+  let matched: string | undefined;
+  for (const [key, value] of new URLSearchParams(query)) {
+    if (encodeQueryParam(key) !== name) continue;
+    if (matched !== undefined) {
+      return fail(
+        SignatureErrorCode.InvalidComponent,
+        `Query parameter ${name} occurs more than once`
+      );
+    }
+    matched = value;
+  }
+  if (matched === undefined) {
     return fail(
       SignatureErrorCode.MissingField,
       `Missing query parameter ${name}`
     );
   }
-  if (values.length > 1) {
-    return fail(
-      SignatureErrorCode.InvalidComponent,
-      `Query parameter ${name} occurs more than once`
-    );
-  }
-  return values[0];
+  return encodeQueryParam(matched);
 }
 
 function extractDerived(
