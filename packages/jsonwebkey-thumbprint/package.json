@@ -1,6 +1,6 @@
 {
   "name": "jsonwebkey-thumbprint",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "JWK Thumbprint defined by RFC 7638",
   "main": "./dist/index.cjs",
   "module": "./dist/index.mjs",

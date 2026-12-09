@@ -1,6 +1,6 @@
 {
   "name": "web-bot-auth",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Web Bot Authentication using HTTP Message Signatures",
   "main": "./dist/index.cjs",
   "module": "./dist/index.mjs",
@@ -55,8 +55,8 @@
   },
   "homepage": "https://github.com/cloudflare/web-bot-auth#readme",
   "dependencies": {
-    "http-message-sig": "^0.3.0",
-    "jsonwebkey-thumbprint": "^0.1.0",
+    "http-message-sig": "^0.4.0",
+    "jsonwebkey-thumbprint": "^0.2.0",
     "structured-headers": "2.1.1"
   }
 }
