@@ -29,6 +29,7 @@ describe("Content-Digest", () => {
 
   it.each([
     [null, SignatureErrorCode.MissingField],
+    ["", SignatureErrorCode.MissingField],
     ["sha-256=1", SignatureErrorCode.MalformedField],
     [`${sha256}, sha-512=:AAAA:`, SignatureErrorCode.VerificationFailed],
     ["md5=:AAAA:", SignatureErrorCode.UnsupportedFeature],

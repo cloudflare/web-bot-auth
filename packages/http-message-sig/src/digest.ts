@@ -45,6 +45,12 @@ function parseContentDigest(
       error
     );
   }
+  if (dictionary.size === 0) {
+    throw new SignatureError(
+      SignatureErrorCode.MissingField,
+      "Missing Content-Digest"
+    );
+  }
   const digests: [ContentDigestAlgorithm, ArrayBuffer][] = [];
   for (const [algorithm, [value]] of dictionary) {
     if (!isContentDigestAlgorithm(algorithm)) continue;
@@ -63,13 +69,7 @@ export async function verifyContentDigest(
   field: string | null,
   content: BufferSource
 ): Promise<void> {
-  if (field === null) {
-    throw new SignatureError(
-      SignatureErrorCode.MissingField,
-      "Missing Content-Digest"
-    );
-  }
-  const digests = parseContentDigest(field);
+  const digests = parseContentDigest(field ?? "");
   if (digests.length === 0) {
     throw new SignatureError(
       SignatureErrorCode.UnsupportedFeature,
