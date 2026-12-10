@@ -171,6 +171,9 @@ pub struct SignatureAgentCard {
     /// Inline JWK Set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jwks: Option<JSONWebKeySet>,
+    /// JAFAR IP list URI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ips_uri: Option<String>,
     /// Web Bot Auth metadata.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_bot_auth: Option<WebBotAuthMetadata>,
@@ -190,7 +193,7 @@ fn valid_http_uri(uri: &str, scheme: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    !authority.is_empty() && !authority.chars().any(char::is_whitespace)
+    !authority.is_empty() && !uri.chars().any(char::is_whitespace) && url::Url::parse(uri).is_ok()
 }
 
 fn valid_uri_with_scheme(uri: &str, scheme: &str) -> bool {
@@ -484,6 +487,7 @@ fn validate_signature_agent_card(
         && card.contacts.is_none()
         && card.jwks_uri.is_none()
         && card.jwks.is_none()
+        && card.ips_uri.is_none()
         && card.web_bot_auth.is_none()
     {
         return Err(RegistryError::Invalid(
@@ -495,12 +499,25 @@ fn validate_signature_agent_card(
             "card must not contain both jwks and jwks_uri".into(),
         ));
     }
-    if let (Some(expected), Some(actual)) = (card_url, &card.client_id)
-        && expected != actual
-    {
+    if card.jwks_uri.is_none() && card.jwks.is_none() {
         return Err(RegistryError::Invalid(
-            "client_id must match the card URL".into(),
+            "card must contain either jwks or jwks_uri".into(),
         ));
+    }
+    if let Some(expected) = card_url {
+        match &card.client_id {
+            None => {
+                return Err(RegistryError::Invalid(
+                    "client_id is required when card URL is known".into(),
+                ));
+            }
+            Some(actual) if expected != actual => {
+                return Err(RegistryError::Invalid(
+                    "client_id must match the card URL".into(),
+                ));
+            }
+            Some(_) => {}
+        }
     }
 
     validate_optional_uri(card.client_id.as_ref(), "client_id", &["https://"])?;
@@ -516,6 +533,7 @@ fn validate_signature_agent_card(
     )?;
     validate_contacts(card.contacts.as_ref())?;
     validate_optional_uri(card.jwks_uri.as_ref(), "jwks_uri", &["https://"])?;
+    validate_optional_uri(card.ips_uri.as_ref(), "ips_uri", &["https://"])?;
     validate_web_bot_auth(card.web_bot_auth.as_ref())?;
     Ok(())
 }
@@ -686,6 +704,48 @@ mod tests {
                 let error = parsed.unwrap_err().to_string();
                 assert!(error.contains(&vector.error.unwrap()));
             }
+        }
+    }
+
+    #[test]
+    fn validates_card_constraints_and_uri_hygiene() {
+        let missing_keys = parse_signature_agent_card(
+            r#"{"client_id":"https://example.com/bot"}"#,
+            Some("https://example.com/bot"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(missing_keys.contains("card must contain either jwks or jwks_uri"));
+
+        let missing_client_id = parse_signature_agent_card(
+            r#"{"jwks_uri":"https://example.com/jwks.json"}"#,
+            Some("https://example.com/bot"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(missing_client_id.contains("client_id is required when card URL is known"));
+
+        let with_ips = parse_signature_agent_card(
+            r#"{"jwks_uri":"https://example.com/jwks.json","ips_uri":"https://example.com/ips.json"}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            with_ips.ips_uri.as_deref(),
+            Some("https://example.com/ips.json")
+        );
+
+        for bad_uri in [
+            "http://example.com/ips.json",
+            "https://example.com/has space",
+            "https://[::1/bad",
+        ] {
+            let json =
+                format!(r#"{{"jwks_uri":"https://example.com/jwks.json","ips_uri":"{bad_uri}"}}"#);
+            assert!(
+                parse_signature_agent_card(&json, None).is_err(),
+                "{bad_uri}"
+            );
         }
     }
 }
