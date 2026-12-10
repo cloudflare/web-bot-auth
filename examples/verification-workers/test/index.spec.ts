@@ -725,10 +725,44 @@ describe("/v0/api/proxy-directory endpoint", () => {
 		expect(response.headers.get("Access-Control-Allow-Origin")).toEqual(
 			sampleURL
 		);
-		expect(response.headers.get("Content-Type")).toEqual("text/plain");
+		expect(response.headers.get("Content-Type")).toEqual(
+			"text/plain; charset=utf-8"
+		);
+		expect(response.headers.get("X-Content-Type-Options")).toEqual("nosniff");
 		expect(response.headers.get("X-Directory-Features")).toContain(
 			'"content_digest":{"supported":false'
 		);
 		expect(await response.json()).toEqual(directory);
 	});
+
+	it.each([
+		["text/html; charset=utf-8", "text/plain; charset=utf-8"],
+		["image/svg+xml", "text/plain; charset=utf-8"],
+		["application/json; charset=utf-8", "application/json"],
+		[
+			"application/http-message-signatures-directory+json; charset=utf-8",
+			"application/http-message-signatures-directory+json",
+		],
+	])(
+		"sanitizes upstream Content-Type %s to %s with nosniff",
+		async (upstreamType, expectedType) => {
+			vi.stubGlobal(
+				"fetch",
+				mockedFetch(
+					new Response(JSON.stringify({ keys: [] }), {
+						headers: { "Content-Type": upstreamType },
+					})
+				)
+			);
+
+			const response = await fetchValidator({
+				url: directoryURL,
+				"cf-turnstile-response": "token",
+			});
+
+			expect(response.status).toEqual(200);
+			expect(response.headers.get("Content-Type")).toEqual(expectedType);
+			expect(response.headers.get("X-Content-Type-Options")).toEqual("nosniff");
+		}
+	);
 });

@@ -33,6 +33,8 @@ export interface ProxyDirectoryDeps {
 
 const DIRECTORY_FETCH_TIMEOUT_MS = 5_000;
 const DIRECTORY_RESPONSE_MAX_BYTES = 64_000;
+const DIRECTORY_MEDIA_TYPE =
+	"application/http-message-signatures-directory+json";
 const TURNSTILE_VERIFY_URL =
 	"https://challenges.cloudflare.com/turnstile/v0/siteverify";
 
@@ -218,9 +220,21 @@ export async function proxyDirectoryRequest(
 		);
 	}
 
+	const upstreamMediaType = response.headers
+		.get("Content-Type")
+		?.split(";", 1)[0]
+		?.trim()
+		.toLowerCase();
+	const safeContentType =
+		upstreamMediaType === DIRECTORY_MEDIA_TYPE ||
+		upstreamMediaType === "application/json"
+			? upstreamMediaType
+			: "text/plain; charset=utf-8";
+
 	const headers: Record<string, string> = {
 		"Access-Control-Allow-Origin": origin,
-		"Content-Type": response.headers.get("Content-Type") ?? "application/json",
+		"Content-Type": safeContentType,
+		"X-Content-Type-Options": "nosniff",
 	};
 	try {
 		const { jwks } = parseSignatureAgentCard({ jwks: JSON.parse(text) });
