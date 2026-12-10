@@ -1050,4 +1050,32 @@ describe("verifySignature", () => {
     expect(roundTrip.algorithm).toBe("ml-dsa-44");
     expect(roundTrip.signature.byteLength).toBe(2420);
   });
+
+  it("encodes identical signature bytes when Uint8Array.prototype.toBase64 is unavailable", () => {
+    const sigBytes = new Uint8Array([0xfb, 0xff, 0xfe, 0x01, 0x02]);
+    const options = {
+      components: ["@authority"],
+      parameters: { created: 1_618_884_475, alg: "test-alg", keyid: "k1" },
+      signer: { algorithm: "test-alg", sign: () => sigBytes },
+    };
+    const expected = createSignatureSync(request, options);
+    const descriptor = Object.getOwnPropertyDescriptor(
+      Uint8Array.prototype,
+      "toBase64"
+    );
+    Object.defineProperty(Uint8Array.prototype, "toBase64", {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      expect(createSignatureSync(request, options)).toEqual(expected);
+    } finally {
+      if (descriptor !== undefined) {
+        Object.defineProperty(Uint8Array.prototype, "toBase64", descriptor);
+      } else {
+        Reflect.deleteProperty(Uint8Array.prototype, "toBase64");
+      }
+    }
+  });
 });
