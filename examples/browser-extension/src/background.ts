@@ -54,6 +54,8 @@ class Ed25519Signer implements WebBotSignerSync {
   }
 }
 
+const signer = new Ed25519Signer(jwk);
+
 chrome.webRequest.onBeforeSendHeaders.addListener(
   function (details) {
     details.requestHeaders?.push({
@@ -71,7 +73,7 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
     });
     const now = new Date();
     const signature = signSync(request, {
-      signer: new Ed25519Signer(jwk),
+      signer,
       created: now,
       expires: new Date(now.getTime() + MAX_AGE_IN_MS),
     });

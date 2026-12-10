@@ -62,27 +62,32 @@ function errorMessage(error: unknown): string {
 		: `${error.message}: ${errorMessage(error.cause)}`;
 }
 
-async function getExampleDirectory(): Promise<Directory> {
-	const [ed25519Signer, mldsa44Signer] = await getSigners();
-	const nbf = new Date("2025-04-01").getTime();
-	return {
-		keys: [
-			{
-				kid: ed25519Signer.keyid,
-				kty: ed25519Jwk.kty,
-				crv: ed25519Jwk.crv,
-				x: ed25519Jwk.x,
-				nbf,
-			},
-			{
-				kid: mldsa44Signer.keyid,
-				kty: mldsa44Jwk.kty,
-				alg: mldsa44Jwk.alg,
-				pub: mldsa44Jwk.pub,
-				nbf,
-			},
-		],
-	};
+let signersPromise: Promise<readonly [WebBotSigner, WebBotSigner]> | undefined;
+let exampleDirectoryPromise: Promise<Directory> | undefined;
+
+function getExampleDirectory(): Promise<Directory> {
+	return (exampleDirectoryPromise ??= (async () => {
+		const [ed25519Signer, mldsa44Signer] = await getSigners();
+		const nbf = new Date("2025-04-01").getTime();
+		return {
+			keys: [
+				{
+					kid: ed25519Signer.keyid,
+					kty: ed25519Jwk.kty,
+					crv: ed25519Jwk.crv,
+					x: ed25519Jwk.x,
+					nbf,
+				},
+				{
+					kid: mldsa44Signer.keyid,
+					kty: mldsa44Jwk.kty,
+					alg: mldsa44Jwk.alg,
+					pub: mldsa44Jwk.pub,
+					nbf,
+				},
+			],
+		};
+	})());
 }
 
 function signatureAgentOrigin(env: Env): string {
@@ -117,11 +122,15 @@ function registryResponse(env: Env): Response {
 }
 
 async function getSigner(): Promise<WebBotSigner> {
-	return signerFromJWK(ed25519Jwk);
+	const [ed25519Signer] = await getSigners();
+	return ed25519Signer;
 }
 
-async function getSigners(): Promise<readonly WebBotSigner[]> {
-	return Promise.all([signerFromJWK(ed25519Jwk), signerFromJWK(mldsa44Jwk)]);
+function getSigners(): Promise<readonly [WebBotSigner, WebBotSigner]> {
+	return (signersPromise ??= Promise.all([
+		signerFromJWK(ed25519Jwk),
+		signerFromJWK(mldsa44Jwk),
+	]));
 }
 
 async function serveExampleDirectory(request: Request): Promise<Response> {
@@ -409,6 +418,12 @@ async function resolveVerifier(
 		throw new Error("directory contains too many keys");
 	for (const key of directory.keys) {
 		try {
+			const thumbprint = await jwkToKeyID(
+				key,
+				(data) => crypto.subtle.digest("SHA-256", data),
+				(hash) => base64Url(new Uint8Array(hash))
+			);
+			if (thumbprint !== keyid) continue;
 			const verifier = await verifierFromJWK(key);
 			if (verifier.keyid === keyid) return verifier;
 		} catch {
