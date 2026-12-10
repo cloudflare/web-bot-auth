@@ -7,8 +7,23 @@ import type {
   WebBotVerifier,
 } from "./index";
 
+type Base64Uint8Array = Uint8Array & {
+  toBase64?: (options?: {
+    alphabet?: "base64" | "base64url";
+    omitPadding?: boolean;
+  }) => string;
+};
+
 function base64Url(buffer: ArrayBuffer): string {
-  return btoa(String.fromCharCode(...new Uint8Array(buffer)))
+  const bytes = new Uint8Array(buffer) as Base64Uint8Array;
+  if (typeof bytes.toBase64 === "function") {
+    return bytes.toBase64({ alphabet: "base64url", omitPadding: true });
+  }
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary)
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
     .replace(/=+$/, "");

@@ -32,6 +32,8 @@ import type {
 } from "./types";
 
 const encoder = new TextEncoder();
+const EMPTY_COMPONENT_PARAMETERS: ComponentParameters = Object.freeze({});
+const EMPTY_FIELDS: readonly FieldOccurrence[] = Object.freeze([]);
 const fieldNamePattern = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const sfKeyPattern = /^[a-z*][a-z0-9_.*-]*$/;
 const derivedComponents = new Set([
@@ -47,19 +49,43 @@ const derivedComponents = new Set([
 ]);
 const unsupportedParameters = new Set(["sf", "bs", "tr"]);
 
+type Base64Uint8Array = Uint8Array & {
+  toBase64?: () => string;
+};
+
+function toBase64(bytes: Uint8Array): string {
+  const value = bytes as Base64Uint8Array;
+  if (typeof value.toBase64 === "function") return value.toBase64();
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+interface ParsedTarget {
+  readonly url: URL;
+  readonly targetUri: string;
+  readonly path: string;
+  readonly query: string;
+}
+
 interface RequestSnapshot {
   readonly kind: "request";
   readonly native: boolean;
   readonly method: string;
   readonly targetUri: string;
   readonly requestTarget?: string;
+  readonly headers?: Headers;
   readonly fields: readonly FieldOccurrence[];
   readonly trailers: readonly FieldOccurrence[];
+  parsedTarget?: ParsedTarget;
 }
 
 interface ResponseSnapshot {
   readonly kind: "response";
   readonly status: number;
+  readonly headers?: Headers;
   readonly fields: readonly FieldOccurrence[];
   readonly trailers: readonly FieldOccurrence[];
   readonly request?: RequestSnapshot;
@@ -182,6 +208,12 @@ export function component(
 function copyComponentParameters(
   parameters: ComponentParameters
 ): ComponentParameters {
+  let hasAny = false;
+  for (const _ in parameters) {
+    hasAny = true;
+    break;
+  }
+  if (!hasAny) return EMPTY_COMPONENT_PARAMETERS;
   const output: Record<string, Rfc8941BareItem> = {};
   for (const [name, value] of Object.entries(parameters)) {
     validateParameterName(name);
@@ -256,6 +288,11 @@ function validateComponent(value: ComponentDescriptor): void {
   }
 }
 
+function hasNoParameters(parameters: ComponentParameters): boolean {
+  for (const _ in parameters) return false;
+  return true;
+}
+
 function componentMap(value: ComponentDescriptor): Parameters {
   const output: Parameters = new Map();
   for (const [name, parameterValue] of Object.entries(value.parameters)) {
@@ -264,12 +301,17 @@ function componentMap(value: ComponentDescriptor): Parameters {
   return output;
 }
 
-export function componentIdentity(input: SignatureComponent): string {
-  const value = normalizeComponent(input);
+function serializeComponentDescriptor(value: ComponentDescriptor): string {
+  if (hasNoParameters(value.parameters)) return `"${value.name}"`;
   return serializeItem(value.name, componentMap(value));
 }
 
+export function componentIdentity(input: SignatureComponent): string {
+  return serializeComponentDescriptor(normalizeComponent(input));
+}
+
 function equivalentIdentity(input: ComponentDescriptor): string {
+  if (hasNoParameters(input.parameters)) return `"${input.name}"`;
   const ordered = Object.entries(input.parameters)
     .filter((entry) => entry[1] !== undefined)
     .sort(([left], [right]) => left.localeCompare(right));
@@ -300,26 +342,22 @@ function normalizeComponents(
   return Object.freeze(output);
 }
 
-function fieldsFromHeaders(headers: Headers): readonly FieldOccurrence[] {
-  const fields: FieldOccurrence[] = [];
-  headers.forEach((value, name) => fields.push(Object.freeze({ name, value })));
-  return Object.freeze(fields);
-}
-
 function copyFields(
   fields: readonly FieldOccurrence[]
 ): readonly FieldOccurrence[] {
-  return Object.freeze(
-    fields.map(({ name, value }) => {
-      if (!fieldNamePattern.test(name)) {
-        fail(SignatureErrorCode.MalformedField, `Invalid field name ${name}`);
-      }
-      return Object.freeze({
-        name: name.toLowerCase(),
-        value: normalizeFieldValue(value),
-      });
-    })
-  );
+  if (fields.length === 0) return EMPTY_FIELDS;
+  const output: FieldOccurrence[] = [];
+  for (let i = 0; i < fields.length; i += 1) {
+    const { name, value } = fields[i];
+    if (!fieldNamePattern.test(name)) {
+      fail(SignatureErrorCode.MalformedField, `Invalid field name ${name}`);
+    }
+    output.push({
+      name: name.toLowerCase(),
+      value: normalizeFieldValue(value),
+    });
+  }
+  return output;
 }
 
 function isNativeRequest(
@@ -336,14 +374,15 @@ function snapshotRequest(
   message: Request | RequestDescriptor
 ): RequestSnapshot {
   if (isNativeRequest(message)) {
-    return Object.freeze({
+    return {
       kind: "request",
       native: true,
       method: message.method,
       targetUri: message.url,
-      fields: fieldsFromHeaders(message.headers),
-      trailers: Object.freeze([]),
-    });
+      headers: message.headers,
+      fields: EMPTY_FIELDS,
+      trailers: EMPTY_FIELDS,
+    };
   }
   if (!fieldNamePattern.test(message.method)) {
     fail(SignatureErrorCode.InvalidComponent, "Invalid request method");
@@ -352,15 +391,18 @@ function snapshotRequest(
   if (message.requestTarget !== undefined) {
     validateAscii(message.requestTarget, "Request target");
   }
-  return Object.freeze({
+  return {
     kind: "request",
     native: false,
     method: message.method,
     targetUri: message.targetUri,
     requestTarget: message.requestTarget,
     fields: copyFields(message.fields),
-    trailers: copyFields(message.trailers ?? []),
-  });
+    trailers:
+      message.trailers === undefined
+        ? EMPTY_FIELDS
+        : copyFields(message.trailers),
+  };
 }
 
 function snapshotMessage(message: SignatureMessage): MessageSnapshot {
@@ -368,12 +410,13 @@ function snapshotMessage(message: SignatureMessage): MessageSnapshot {
     return snapshotRequest(message);
   }
   if (isNativeResponse(message)) {
-    return Object.freeze({
+    return {
       kind: "response",
       status: message.status,
-      fields: fieldsFromHeaders(message.headers),
-      trailers: Object.freeze([]),
-    });
+      headers: message.headers,
+      fields: EMPTY_FIELDS,
+      trailers: EMPTY_FIELDS,
+    };
   }
   if (message.kind === "request") return snapshotRequest(message);
   if (
@@ -383,27 +426,39 @@ function snapshotMessage(message: SignatureMessage): MessageSnapshot {
   ) {
     fail(SignatureErrorCode.InvalidComponent, "Invalid response status");
   }
-  return Object.freeze({
+  return {
     kind: "response",
     status: message.status,
     fields: copyFields(message.fields),
-    trailers: copyFields(message.trailers ?? []),
+    trailers:
+      message.trailers === undefined
+        ? EMPTY_FIELDS
+        : copyFields(message.trailers),
     request:
       message.request === undefined
         ? undefined
         : snapshotRequest(message.request),
-  });
+  };
 }
 
 function normalizeFieldValue(value: string): string {
-  return value.replace(/\r\n[\t ]+/g, " ").replace(/^[\t ]+|[\t ]+$/g, "");
+  if (value.includes("\r")) {
+    value = value.replace(/\r\n[\t ]+/g, " ");
+  }
+  const len = value.length;
+  if (len === 0) return value;
+  const first = value.charCodeAt(0);
+  const last = value.charCodeAt(len - 1);
+  if (first === 0x20 || first === 0x09 || last === 0x20 || last === 0x09) {
+    return value.replace(/^[\t ]+|[\t ]+$/g, "");
+  }
+  return value;
 }
 
 function validateAscii(value: string, location: string): void {
-  for (const character of value) {
-    const code = character.charCodeAt(0);
-    if (code > 0x7e || code < 0x20 || code === 0x7f) {
-      if (code === 0x09) continue;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if ((code < 0x20 && code !== 0x09) || code > 0x7e) {
       fail(
         SignatureErrorCode.MalformedField,
         `${location} is not ASCII field content`
@@ -417,21 +472,29 @@ function extractField(
   name: string,
   trailers: boolean
 ): string {
-  const source = trailers ? snapshot.trailers : snapshot.fields;
-  const values: string[] = [];
-  for (const field of source) {
-    if (field.name !== name) continue;
-    const value = normalizeFieldValue(field.value);
+  if (!trailers && snapshot.headers !== undefined) {
+    const raw = snapshot.headers.get(name);
+    if (raw === null) {
+      return fail(SignatureErrorCode.MissingField, `Missing field ${name}`);
+    }
+    const value = normalizeFieldValue(raw);
     // RFC 9421, Section 2.5: the signature base is ASCII. Checked here so it
     // applies to covered fields only, and to Fetch messages and descriptors
     // alike.
     validateAscii(value, `Field ${name}`);
-    values.push(value);
+    return value;
   }
-  if (values.length === 0) {
+  const source = trailers ? snapshot.trailers : snapshot.fields;
+  let result: string | undefined;
+  for (const field of source) {
+    if (field.name !== name) continue;
+    validateAscii(field.value, `Field ${name}`);
+    result = result === undefined ? field.value : `${result}, ${field.value}`;
+  }
+  if (result === undefined) {
     return fail(SignatureErrorCode.MissingField, `Missing field ${name}`);
   }
-  return values.join(", ");
+  return result;
 }
 
 function requestForComponent(
@@ -460,15 +523,8 @@ function requestUrl(snapshot: RequestSnapshot, name: string): URL {
   }
 }
 
-function requestTarget(
-  snapshot: RequestSnapshot,
-  name: string
-): {
-  readonly url: URL;
-  readonly targetUri: string;
-  readonly path: string;
-  readonly query: string;
-} {
+function requestTarget(snapshot: RequestSnapshot, name: string): ParsedTarget {
+  if (snapshot.parsedTarget !== undefined) return snapshot.parsedTarget;
   const url = requestUrl(snapshot, name);
   let { targetUri } = snapshot;
   // URL.hash is empty for a bare "#".
@@ -497,7 +553,7 @@ function requestTarget(
       ? pathStart
       : queryStart;
   const pathEnd = queryStart === -1 ? targetUri.length : queryStart;
-  return Object.freeze({
+  const parsed: ParsedTarget = {
     url,
     targetUri,
     path:
@@ -505,7 +561,9 @@ function requestTarget(
         ? "/"
         : targetUri.slice(start, pathEnd),
     query: queryStart === -1 ? "?" : targetUri.slice(queryStart),
-  });
+  };
+  snapshot.parsedTarget = parsed;
+  return parsed;
 }
 
 function encodeQueryParam(value: string): string {
@@ -625,10 +683,13 @@ function buildSignatureBase(
   components: readonly ComponentDescriptor[],
   signatureInput: InnerList
 ): Uint8Array {
-  const lines = components.map(
-    (value) =>
-      `${serializeItem(value.name, componentMap(value))}: ${extractComponentValue(snapshot, value)}`
-  );
+  const lines: string[] = [];
+  for (let i = 0; i < components.length; i += 1) {
+    const value = components[i];
+    lines.push(
+      `${serializeComponentDescriptor(value)}: ${extractComponentValue(snapshot, value)}`
+    );
+  }
   lines.push(`"@signature-params": ${serializeInnerList(signatureInput)}`);
   return encoder.encode(lines.join("\n"));
 }
@@ -664,17 +725,14 @@ function createInput(
   assertAlgorithm(parameters.alg, algorithm);
   const innerList = componentsToInnerList(components, parameters);
   const dictionary: Dictionary = new Map([[label, innerList]]);
-  return Object.freeze({
+  return {
     base: buildSignatureBase(snapshot, components, innerList),
     signatureInput: serializeDictionary(dictionary),
-  });
+  };
 }
 
 function signatureDictionary(label: string, signature: Uint8Array): string {
-  const bytes = Uint8Array.from(signature).buffer;
-  const item: Item = [bytes, new Map()];
-  const dictionary: Dictionary = new Map([[label, item]]);
-  return serializeDictionary(dictionary);
+  return `${label}=:${toBase64(signature)}:`;
 }
 
 export async function createSignature(
@@ -714,81 +772,112 @@ export function createSignatureSync(
   });
 }
 
-function topLevelMemberCount(input: string): number {
-  let count = input.trim() === "" ? 0 : 1;
-  let depth = 0;
-  let quoted = false;
-  let escaped = false;
-  for (const character of input) {
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (quoted && character === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (character === '"') quoted = !quoted;
-    if (quoted) continue;
-    if (character === "(") depth += 1;
-    if (character === ")") depth -= 1;
-    if (character === "," && depth === 0) count += 1;
-  }
-  return count;
-}
-
-function assertIntegerTimestamp(input: string, start: number): void {
-  while (input[start] === " ") start += 1;
+function decimalTimestampName(
+  input: string,
+  start: number
+): string | undefined {
+  while (input.charCodeAt(start) === 32) start += 1;
   const name = input.startsWith("created=", start)
     ? "created"
     : input.startsWith("expires=", start)
       ? "expires"
       : undefined;
-  if (name === undefined) return;
+  if (name === undefined) return undefined;
   start += name.length + 1;
-  if (input[start] === "-") start += 1;
-  // The Structured Fields parser has already validated the number syntax.
+  if (input.charCodeAt(start) === 45) start += 1;
+  // The Structured Fields parser validates the number syntax.
   while (input.charCodeAt(start) >= 48 && input.charCodeAt(start) <= 57)
     start += 1;
-  if (input[start] === ".")
-    fail(SignatureErrorCode.MalformedField, `${name} must be an integer`);
+  return input.charCodeAt(start) === 46 ? name : undefined;
 }
 
-function rawParameterCount(
+function scanStrictDictionary(
   input: string,
-  dictionary: Dictionary,
+  name: string,
   timestampLabel: string | null | undefined
-): number {
-  let count = 0;
+): {
+  readonly memberCount: number;
+  readonly paramCount: number;
+  readonly decimalTimestamp: string | undefined;
+} {
+  let hasNonWs = false;
+  let commaCount = 0;
+  let paramCount = 0;
+  let depth = 0;
   let quoted = false;
-  const labels =
-    typeof timestampLabel === "string" ? dictionary.keys() : undefined;
-  let label = labels?.next().value;
   let signatureParameters = false;
-  for (let index = 0; index < input.length; index += 1) {
-    const character = input[index];
-    if (quoted && character === "\\") {
-      index += 1;
+  let decimalTimestamp: string | undefined;
+  const checkTimestamps = timestampLabel !== null;
+  let inLabel = checkTimestamps;
+  let labelStart = -1;
+  let labelEnd = -1;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (quoted) {
+      if (code === 92) {
+        i += 1;
+      } else if (code === 34) {
+        quoted = false;
+      }
       continue;
     }
-    if (character === '"') quoted = !quoted;
-    if (quoted) continue;
-    if (character === ";") {
-      count += 1;
+    if (code === 34) {
+      hasNonWs = true;
+      quoted = true;
+      continue;
+    }
+    if (code === 64 || (code === 37 && input.charCodeAt(i + 1) === 34)) {
+      fail(
+        SignatureErrorCode.UnsupportedFeature,
+        `${name} uses an RFC 9651-only value`
+      );
+    }
+    if (code !== 32 && code !== 9 && code !== 13 && code !== 10) {
+      hasNonWs = true;
+    }
+    if (inLabel && depth === 0) {
+      if (labelStart === -1) {
+        if (code !== 32 && code !== 9) labelStart = i;
+      } else if (code === 61 || code === 59 || code === 44) {
+        labelEnd = i;
+        inLabel = false;
+      }
+    }
+    if (code === 40) {
+      depth += 1;
+    } else if (code === 41) {
+      depth -= 1;
+      if (checkTimestamps && depth === 0) signatureParameters = true;
+    } else if (code === 44 && depth === 0) {
+      commaCount += 1;
+      if (checkTimestamps) {
+        signatureParameters = false;
+        inLabel = true;
+        labelStart = -1;
+        labelEnd = -1;
+      }
+    } else if (code === 59) {
+      paramCount += 1;
       if (
         signatureParameters &&
-        (timestampLabel === undefined || timestampLabel === label)
+        decimalTimestamp === undefined &&
+        (timestampLabel === undefined ||
+          (typeof timestampLabel === "string" &&
+            labelStart !== -1 &&
+            labelEnd - labelStart === timestampLabel.length &&
+            input.startsWith(timestampLabel, labelStart)))
       ) {
-        assertIntegerTimestamp(input, index + 1);
+        decimalTimestamp = decimalTimestampName(input, i + 1);
       }
-    } else if (timestampLabel !== null && character === ",") {
-      label = labels?.next().value;
-      signatureParameters = false;
-    } else if (timestampLabel !== null && character === ")") {
-      signatureParameters = true;
     }
   }
-  return count;
+
+  return {
+    memberCount: hasNonWs ? commaCount + 1 : 0,
+    paramCount,
+    decimalTimestamp,
+  };
 }
 
 function parsedParameterCount(dictionary: Dictionary): number {
@@ -804,25 +893,21 @@ function parsedParameterCount(dictionary: Dictionary): number {
 
 function assertNoRfc9651Syntax(input: string, name: string): void {
   let quoted = false;
-  let escaped = false;
-  for (let index = 0; index < input.length; index += 1) {
-    const character = input[index];
-    if (escaped) {
-      escaped = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (quoted) {
+      if (code === 92) {
+        i += 1;
+      } else if (code === 34) {
+        quoted = false;
+      }
       continue;
     }
-    if (quoted && character === "\\") {
-      escaped = true;
+    if (code === 34) {
+      quoted = true;
       continue;
     }
-    if (character === '"') {
-      quoted = !quoted;
-      continue;
-    }
-    if (
-      !quoted &&
-      (character === "@" || (character === "%" && input[index + 1] === '"'))
-    ) {
+    if (code === 64 || (code === 37 && input.charCodeAt(i + 1) === 34)) {
       fail(
         SignatureErrorCode.UnsupportedFeature,
         `${name} uses an RFC 9651-only value`
@@ -848,17 +933,27 @@ function parseStrictDictionary(
   name: string,
   timestampLabel: string | null | undefined
 ): Dictionary {
-  const dictionary = parseRfc8941Dictionary(input, name);
-  if (topLevelMemberCount(input) !== dictionary.size) {
+  const scan = scanStrictDictionary(input, name, timestampLabel);
+  let dictionary: Dictionary;
+  try {
+    dictionary = parseDictionary(input);
+  } catch (error) {
+    return fail(SignatureErrorCode.MalformedField, `Malformed ${name}`, error);
+  }
+  assertRfc8941Dictionary(dictionary, name);
+  if (scan.memberCount !== dictionary.size) {
     return fail(
       SignatureErrorCode.DuplicateLabel,
       `${name} has duplicate labels`
     );
   }
-  if (
-    rawParameterCount(input, dictionary, timestampLabel) !==
-    parsedParameterCount(dictionary)
-  ) {
+  if (scan.decimalTimestamp !== undefined) {
+    return fail(
+      SignatureErrorCode.MalformedField,
+      `${scan.decimalTimestamp} must be an integer`
+    );
+  }
+  if (scan.paramCount !== parsedParameterCount(dictionary)) {
     return fail(
       SignatureErrorCode.MalformedField,
       `${name} has duplicate parameters`
@@ -867,19 +962,28 @@ function parseStrictDictionary(
   return dictionary;
 }
 
+function assertRfc8941BareItem(value: BareItem, name: string): void {
+  if (!isRfc8941BareItem(value)) {
+    fail(
+      SignatureErrorCode.UnsupportedFeature,
+      `${name} uses an RFC 9651-only value`
+    );
+  }
+}
+
 function assertRfc8941Dictionary(dictionary: Dictionary, name: string): void {
   for (const member of dictionary.values()) {
     if (isInnerList(member)) {
       for (const [value, parameters] of member[0]) {
-        validateBareItem(value, name);
+        assertRfc8941BareItem(value, name);
         for (const parameter of parameters.values())
-          validateBareItem(parameter, name);
+          assertRfc8941BareItem(parameter, name);
       }
     } else {
-      validateBareItem(member[0], name);
+      assertRfc8941BareItem(member[0], name);
     }
     for (const parameter of member[1].values())
-      validateBareItem(parameter, name);
+      assertRfc8941BareItem(parameter, name);
   }
 }
 
@@ -962,6 +1066,7 @@ function selectedLabel(
 
 function parsedSignatureInput(member: InnerList): ParsedSignatureInput {
   const components: ComponentDescriptor[] = [];
+  const identities = new Set<string>();
   for (const [name, parameters] of member[0]) {
     if (typeof name !== "string") {
       return fail(
@@ -975,28 +1080,55 @@ function parsedSignatureInput(member: InnerList): ParsedSignatureInput {
         `Component identifier ${name} must be lowercase`
       );
     }
-    const values: Record<string, Rfc8941BareItem> = {};
-    for (const [parameterName, value] of parameters) {
-      values[parameterName] = validateBareItem(
-        value,
-        `Component parameter ${parameterName}`
+    let copiedParams: ComponentParameters;
+    if (parameters.size === 0) {
+      copiedParams = EMPTY_COMPONENT_PARAMETERS;
+    } else {
+      const values: Record<string, Rfc8941BareItem> = {};
+      for (const [parameterName, value] of parameters) {
+        values[parameterName] = validateBareItem(
+          value,
+          `Component parameter ${parameterName}`
+        );
+      }
+      copiedParams = Object.freeze(values);
+    }
+    const descriptor: ComponentDescriptor = Object.freeze({
+      name: normalizeComponentName(name),
+      parameters: copiedParams,
+    });
+    validateComponent(descriptor);
+    const identity = equivalentIdentity(descriptor);
+    if (identities.has(identity)) {
+      fail(
+        SignatureErrorCode.DuplicateComponent,
+        `Duplicate component ${identity}`
       );
     }
-    components.push(component(name, values));
+    identities.add(identity);
+    components.push(descriptor);
   }
-  const normalized = normalizeComponents(components);
-  return Object.freeze({
+  return {
     value: member,
-    components: normalized,
+    components: Object.freeze(components),
     parameters: parametersFromMap(member[1]),
-  });
+  };
 }
 
 function signatureBytes(member: Item | InnerList): Uint8Array {
   if (isInnerList(member) || !(member[0] instanceof ArrayBuffer)) {
     return fail(SignatureErrorCode.MalformedField, "Invalid Signature member");
   }
-  return new Uint8Array(member[0].slice(0));
+  return new Uint8Array(member[0]);
+}
+
+function candidateParameters(
+  parameters: SignatureParameters
+): SignatureParameters {
+  for (const value of Object.values(parameters)) {
+    if (value instanceof ArrayBuffer) return copyParameters(parameters);
+  }
+  return parameters;
 }
 
 export function appendSignature(
@@ -1162,7 +1294,7 @@ export async function verifySignature<V extends Verifier>(
     label,
     algorithm: claimedAlgorithm,
     components: parsed.components,
-    parameters: copyParameters(parsed.parameters),
+    parameters: candidateParameters(parsed.parameters),
     signature: signature.slice(),
   });
   let verifier: V;
@@ -1199,7 +1331,7 @@ export async function verifySignature<V extends Verifier>(
     algorithm: verifier.algorithm,
     components: parsed.components,
     parameters: parsed.parameters,
-    signature: signature.slice(),
+    signature,
   });
   if (options.policy.validate !== undefined) {
     const accepted = await options.policy.validate(verified);

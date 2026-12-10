@@ -152,11 +152,36 @@ function seconds(date: Date, name: string): number {
   return Math.floor(milliseconds / 1000);
 }
 
+type Base64Uint8Array = Uint8Array & {
+  toBase64?: (options?: {
+    alphabet?: "base64" | "base64url";
+    omitPadding?: boolean;
+  }) => string;
+};
+
+const DEFAULT_REQUIRED_PARAMETERS: readonly string[] = Object.freeze([
+  "created",
+  "expires",
+  "keyid",
+  "tag",
+]);
+const EMPTY_COMPONENTS: readonly SignatureComponent[] = Object.freeze([]);
+
 function base64(bytes: Uint8Array): string {
-  return btoa(String.fromCharCode(...bytes));
+  const value = bytes as Base64Uint8Array;
+  if (typeof value.toBase64 === "function") return value.toBase64();
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
 }
 
 function base64Url(bytes: Uint8Array): string {
+  const value = bytes as Base64Uint8Array;
+  if (typeof value.toBase64 === "function") {
+    return value.toBase64({ alphabet: "base64url", omitPadding: true });
+  }
   return base64(bytes)
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
@@ -198,62 +223,95 @@ function requestHeader(
   name: string
 ): string | undefined {
   if ("kind" in request) {
-    const values = request.fields
-      .filter((field) => field.name.toLowerCase() === name)
-      .map((field) => field.value.replace(/\r\n[\t ]+/g, " ").trim());
-    return values.length === 0 ? undefined : values.join(", ");
+    let result: string | undefined;
+    for (const field of request.fields) {
+      if (field.name.toLowerCase() !== name) continue;
+      const value = field.value.replace(/\r\n[\t ]+/g, " ").trim();
+      result = result === undefined ? value : `${result}, ${value}`;
+    }
+    return result;
   }
   return request.headers.get(name) ?? undefined;
 }
 
-interface SignatureAgentSelection {
-  readonly component: SignatureComponent;
+interface VerifyCache {
+  inputs?: ReturnType<typeof parseDictionary>;
+  signatureAgent?: SignatureAgentHeader | null;
 }
 
 function signingSignatureAgent(
   request: Request | RequestDescriptor,
   key: string
-): SignatureAgentSelection | undefined {
+): SignatureComponent | undefined {
   const header = requestHeader(request, SIGNATURE_AGENT_HEADER);
   if (header === undefined) return undefined;
   const parsed = parseSignatureAgentHeader(header);
   if (parsed.kind === "legacy") {
     const entry = parsed.entries[0];
     if (entry === undefined) return policyError("Signature-Agent is empty");
-    return Object.freeze({ component: SIGNATURE_AGENT_HEADER });
+    return SIGNATURE_AGENT_HEADER;
   }
   const entry = parsed.entries.find((candidate) => candidate.label === key);
   if (entry === undefined) {
     return policyError(`Signature-Agent has no supported member ${key}`);
   }
-  return Object.freeze({
-    component: component(SIGNATURE_AGENT_HEADER, { key }),
-  });
+  return component(SIGNATURE_AGENT_HEADER, { key });
+}
+
+function hasNoParameters(
+  parameters: ComponentDescriptor["parameters"]
+): boolean {
+  for (const _ in parameters) return false;
+  return true;
 }
 
 function hasExactBareTarget(
   components: readonly ComponentDescriptor[]
 ): boolean {
-  return components.some(
-    ({ name, parameters }) =>
+  for (const { name, parameters } of components) {
+    if (
       (name === "@authority" || name === "@target-uri") &&
-      Object.keys(parameters).length === 0
-  );
+      hasNoParameters(parameters)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getParsedSignatureAgent(
+  request: Request | RequestDescriptor,
+  cache: VerifyCache
+): SignatureAgentHeader | undefined {
+  if (cache.signatureAgent !== undefined) {
+    return cache.signatureAgent ?? undefined;
+  }
+  const header = requestHeader(request, SIGNATURE_AGENT_HEADER);
+  if (header === undefined) {
+    cache.signatureAgent = null;
+    return undefined;
+  }
+  const parsed = parseSignatureAgentHeader(header);
+  cache.signatureAgent = parsed;
+  return parsed;
 }
 
 function verifiedSignatureAgent(
   request: Request | RequestDescriptor,
   label: string,
-  components: readonly ComponentDescriptor[]
+  components: readonly ComponentDescriptor[],
+  cache: VerifyCache
 ): SignatureAgentEntry | undefined {
-  const header = requestHeader(request, SIGNATURE_AGENT_HEADER);
-  if (header === undefined) return undefined;
-  const parsed = parseSignatureAgentHeader(header);
+  const parsed = getParsedSignatureAgent(request, cache);
+  if (parsed === undefined) return undefined;
   if (parsed.kind === "legacy") {
-    const covered = components.some(
-      ({ name, parameters }) =>
-        name === SIGNATURE_AGENT_HEADER && Object.keys(parameters).length === 0
-    );
+    let covered = false;
+    for (const { name, parameters } of components) {
+      if (name === SIGNATURE_AGENT_HEADER && hasNoParameters(parameters)) {
+        covered = true;
+        break;
+      }
+    }
     if (!covered) {
       return policyError(`signature must cover ${SIGNATURE_AGENT_HEADER}`);
     }
@@ -261,19 +319,21 @@ function verifiedSignatureAgent(
     if (entry === undefined) return policyError("Signature-Agent is empty");
     return Object.freeze({ ...entry });
   }
-  const keys = components.flatMap(({ name, parameters }) => {
-    const entries = Object.entries(parameters);
-    return name === SIGNATURE_AGENT_HEADER &&
-      entries.length === 1 &&
-      typeof parameters.key === "string"
-      ? [parameters.key]
-      : [];
-  });
-  const key = keys.includes(label)
-    ? label
-    : keys.length === 1
-      ? keys[0]
-      : undefined;
+  let matchedLabel = false;
+  let singleKey: string | undefined;
+  let keyCount = 0;
+  for (const { name, parameters } of components) {
+    if (name !== SIGNATURE_AGENT_HEADER || typeof parameters.key !== "string") {
+      continue;
+    }
+    let paramCount = 0;
+    for (const _ in parameters) paramCount += 1;
+    if (paramCount !== 1) continue;
+    keyCount += 1;
+    if (parameters.key === label) matchedLabel = true;
+    singleKey = parameters.key;
+  }
+  const key = matchedLabel ? label : keyCount === 1 ? singleKey : undefined;
   if (key === undefined) {
     return policyError(
       `signature must cover its own ${SIGNATURE_AGENT_HEADER} member`
@@ -288,18 +348,20 @@ function verifiedSignatureAgent(
 
 function assertNestedCoverage(
   request: Request | RequestDescriptor,
-  components: readonly ComponentDescriptor[]
+  components: readonly ComponentDescriptor[],
+  cache: VerifyCache
 ): void {
-  const nestedKeys = components.flatMap(({ name, parameters }) =>
-    name === "signature" && typeof parameters.key === "string"
-      ? [parameters.key]
-      : []
-  );
-  if (nestedKeys.length === 0) return;
+  let nestedKeys: string[] | undefined;
+  for (const { name, parameters } of components) {
+    if (name === "signature" && typeof parameters.key === "string") {
+      (nestedKeys ??= []).push(parameters.key);
+    }
+  }
+  if (nestedKeys === undefined) return;
 
-  const inputs = parseDictionary(
+  const inputs = (cache.inputs ??= parseDictionary(
     requestHeader(request, "signature-input") ?? ""
-  );
+  ));
   for (const key of nestedKeys) {
     const input = inputs.get(key);
     const coversInput = components.some(
@@ -344,15 +406,17 @@ function signingOptions(
   const expires = seconds(options.expires, "expires");
   if (created > expires)
     return policyError("created must not be after expires");
-  const agent = signingSignatureAgent(
+  const agentComponent = signingSignatureAgent(
     request,
     options.signatureAgentKey ?? label
   );
   const components: SignatureComponent[] = [options.target ?? "@authority"];
-  if (agent !== undefined) {
-    components.push(agent.component);
+  if (agentComponent !== undefined) {
+    components.push(agentComponent);
   }
-  components.push(...(options.additionalComponents ?? []));
+  if (options.additionalComponents !== undefined) {
+    components.push(...options.additionalComponents);
+  }
   return {
     label,
     components,
@@ -389,7 +453,8 @@ export function signSync(
 
 function profileCandidate(
   request: Request | RequestDescriptor,
-  candidate: UntrustedSignatureCandidate
+  candidate: UntrustedSignatureCandidate,
+  cache: VerifyCache
 ): UntrustedWebBotSignatureCandidate {
   const { algorithm, parameters, components, label } = candidate;
   if (algorithm !== undefined && !isWebBotAlgorithm(algorithm)) {
@@ -414,8 +479,8 @@ function profileCandidate(
       "signature must cover bare @authority or bare @target-uri"
     );
   }
-  assertNestedCoverage(request, components);
-  const agent = verifiedSignatureAgent(request, label, components);
+  assertNestedCoverage(request, components, cache);
+  const agent = verifiedSignatureAgent(request, label, components, cache);
   return Object.freeze({ keyid, algorithm, signatureAgent: agent });
 }
 
@@ -453,16 +518,19 @@ export function listSignatures(
 
 function rankLabels(
   request: Request | RequestDescriptor,
-  algorithms: readonly WebBotAlgorithm[]
+  algorithms: readonly WebBotAlgorithm[],
+  cache: VerifyCache
 ): readonly (readonly string[])[] | undefined {
   const inputHeader = requestHeader(request, "signature-input");
-  if (inputHeader === undefined) return undefined;
+  // A dictionary without any comma has at most one member, so verifySignature can parse it directly.
+  if (inputHeader === undefined || !inputHeader.includes(",")) return undefined;
   let dictionary: ReturnType<typeof parseDictionary>;
   try {
     dictionary = parseDictionary(inputHeader);
   } catch {
     return undefined;
   }
+  cache.inputs = dictionary;
 
   let wbaCount = 0;
   const candidates: { readonly label: string; readonly rank?: number }[] = [];
@@ -524,15 +592,16 @@ export async function verify<V extends WebBotVerifier>(
 ): Promise<VerifiedWebBotSignature<V>> {
   const algorithms = options.algorithms ?? DEFAULT_ALGORITHMS;
   const now = seconds(options.now ?? new Date(), "now");
+  const cache: VerifyCache = {};
   if (options.label !== undefined) {
-    return verifyLabel(request, options, algorithms, now, options.label);
+    return verifyLabel(request, options, algorithms, now, options.label, cache);
   }
-  const groups = rankLabels(request, algorithms);
+  const groups = rankLabels(request, algorithms, cache);
   if (groups === undefined) {
-    return verifyLabel(request, options, algorithms, now, undefined);
+    return verifyLabel(request, options, algorithms, now, undefined, cache);
   }
   if (groups.length === 1 && groups[0].length === 1) {
-    return verifyLabel(request, options, algorithms, now, groups[0][0]);
+    return verifyLabel(request, options, algorithms, now, groups[0][0], cache);
   }
   let lastError: unknown;
   for (const group of groups) {
@@ -550,6 +619,7 @@ export async function verify<V extends WebBotVerifier>(
         algorithms,
         now,
         group[0],
+        cache,
         attempt
       );
     } catch (error) {
@@ -566,27 +636,27 @@ async function verifyLabel<V extends WebBotVerifier>(
   algorithms: readonly WebBotAlgorithm[],
   now: number,
   label: string | undefined,
+  cache: VerifyCache,
   attempt: { unknownKey: boolean } = { unknownKey: false }
 ): Promise<VerifiedWebBotSignature<V>> {
   let selected: UntrustedWebBotSignatureCandidate | undefined;
+  const requiredParameters =
+    options.requiredParameters === undefined ||
+    options.requiredParameters.length === 0
+      ? DEFAULT_REQUIRED_PARAMETERS
+      : [...DEFAULT_REQUIRED_PARAMETERS, ...options.requiredParameters];
   const verified = await verifySignature(request, {
     label,
     policy: {
       algorithms,
-      requiredComponents: options.requiredComponents ?? [],
-      requiredParameters: [
-        "created",
-        "expires",
-        "keyid",
-        "tag",
-        ...(options.requiredParameters ?? []),
-      ],
+      requiredComponents: options.requiredComponents ?? EMPTY_COMPONENTS,
+      requiredParameters,
       maxAge: options.maxAge ?? 86_400,
       clockSkew: options.clockSkew ?? 0,
       now,
     },
     async resolveVerifier(candidate) {
-      const profile = profileCandidate(request, candidate);
+      const profile = profileCandidate(request, candidate, cache);
       selected = profile;
       const verifier = await options.resolver(profile);
       if (verifier === undefined) {
