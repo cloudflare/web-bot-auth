@@ -149,20 +149,30 @@ pub struct JSONWebKeySet {
 
 impl Thumbprintable {
     fn thumbprint_preimage(&self) -> String {
+        let esc = |s: &str| serde_json::to_string(s).expect("serializing str cannot fail");
         match self {
             Thumbprintable::AKP { alg, pub_key } => {
-                format!("{{\"alg\":\"{alg}\",\"kty\":\"AKP\",\"pub\":\"{pub_key}\"}}")
+                format!(
+                    "{{\"alg\":{},\"kty\":\"AKP\",\"pub\":{}}}",
+                    esc(alg),
+                    esc(pub_key)
+                )
             }
             Thumbprintable::EC { crv, x, y } => {
-                format!("{{\"crv\":\"{crv}\",\"kty\":\"EC\",\"x\":\"{x}\",\"y\":\"{y}\"}}")
+                format!(
+                    "{{\"crv\":{},\"kty\":\"EC\",\"x\":{},\"y\":{}}}",
+                    esc(crv),
+                    esc(x),
+                    esc(y)
+                )
             }
             Thumbprintable::OKP { crv, x } => {
-                format!("{{\"crv\":\"{crv}\",\"kty\":\"OKP\",\"x\":\"{x}\"}}")
+                format!("{{\"crv\":{},\"kty\":\"OKP\",\"x\":{}}}", esc(crv), esc(x))
             }
             Thumbprintable::RSA { e, n } => {
-                format!("{{\"e\":\"{e}\",\"kty\":\"RSA\",\"n\":\"{n}\"}}")
+                format!("{{\"e\":{},\"kty\":\"RSA\",\"n\":{}}}", esc(e), esc(n))
             }
-            Thumbprintable::OCT { k } => format!("{{\"k\":\"{k}\",\"kty\":\"oct\"}}"),
+            Thumbprintable::OCT { k } => format!("{{\"k\":{},\"kty\":\"oct\"}}", esc(k)),
         }
     }
 
@@ -382,16 +392,24 @@ impl<B: CryptoBackend> KeyRing<B> {
     }
 
     /// Retrieve a key. Semantics are identical to `HashMap::get`.
-    pub fn get(&self, identifier: &String) -> Option<&(Algorithm, Vec<u8>)> {
+    pub fn get<Q>(&self, identifier: &Q) -> Option<&(Algorithm, Vec<u8>)>
+    where
+        String: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
         self.ring.get(identifier).map(|entry| &entry.raw)
     }
 
     /// Retrieve the algorithm and prepared verification state for a key.
     /// Used by verification to avoid reconstructing verifying keys per request.
-    pub(crate) fn get_prepared(
+    pub(crate) fn get_prepared<Q>(
         &self,
-        identifier: &String,
-    ) -> Option<(Algorithm, &Result<B::VerifyingKey, CryptoError>)> {
+        identifier: &Q,
+    ) -> Option<(Algorithm, &Result<B::VerifyingKey, CryptoError>)>
+    where
+        String: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
         self.ring
             .get(identifier)
             .map(|entry| (entry.raw.0, &entry.prepared))
@@ -568,5 +586,21 @@ mod tests {
             .unwrap();
         assert_eq!(*alg, Algorithm::MlDsa44);
         assert_eq!(pk.len(), ML_DSA_44_PUBLIC_KEY_LEN);
+    }
+
+    #[test]
+    fn thumbprint_preimage_escapes_json_strings_and_keyring_accepts_str() {
+        let crafted = Thumbprintable::OKP {
+            crv: "a\",\"x\":\"b".into(),
+            x: "c\\\n".into(),
+        };
+        let preimage = crafted.thumbprint_preimage();
+        let parsed: serde_json::Value = serde_json::from_str(&preimage).unwrap();
+        assert_eq!(parsed["crv"], "a\",\"x\":\"b");
+        assert_eq!(parsed["x"], "c\\\n");
+
+        let mut keyring = KeyRing::with_backend(DummyBackend);
+        assert!(keyring.import_raw("k1".into(), Algorithm::Ed25519, vec![1; 32]));
+        assert!(keyring.get("k1").is_some());
     }
 }

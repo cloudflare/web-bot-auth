@@ -248,12 +248,21 @@ fn validate_wba_innerlist(
     innerlist: &sfv::InnerList,
     has_signature_agents: bool,
 ) -> Result<(), ImplementationError> {
-    if !innerlist.params.contains_key("keyid")
-        || !innerlist.params.contains_key("expires")
-        || !innerlist.params.contains_key("created")
-    {
+    let has_keyid = innerlist
+        .params
+        .get("keyid")
+        .and_then(|v| v.as_string())
+        .is_some_and(|s| !s.as_str().is_empty());
+    let created = innerlist.params.get("created").and_then(|v| v.as_integer());
+    let expires = innerlist.params.get("expires").and_then(|v| v.as_integer());
+    let (true, Some(created), Some(expires)) = (has_keyid, created, expires) else {
         return Err(ImplementationError::ParsingError(
             "Web Bot Auth signature requires keyid, tag, created, and expires parameters".into(),
+        ));
+    };
+    if i64::from(created) > i64::from(expires) {
+        return Err(ImplementationError::ParsingError(
+            "Web Bot Auth signature expires must not be earlier than created".into(),
         ));
     }
     let covers_target = innerlist
@@ -388,7 +397,7 @@ impl WebBotAuthVerifier {
                 .params
                 .get("keyid")
                 .and_then(|keyid| keyid.as_string())
-                .is_some_and(|keyid| keyring.get(&keyid.as_str().to_string()).is_some())
+                .is_some_and(|keyid| keyring.get(keyid.as_str()).is_some())
         })
     }
 
@@ -609,9 +618,10 @@ impl WebBotAuthVerifier {
     }
 
     /// Verify the message like [`Self::verify`], but without failing closed on
-    /// the `expires` window: full cryptographic verification always runs, and
-    /// the pre-verification [`SecurityAdvisory`] is returned alongside the
-    /// timing so the caller can decide how to treat an expired signature.
+    /// the `created`/`expires` validity window: full cryptographic verification
+    /// always runs, and the pre-verification [`SecurityAdvisory`] (reporting
+    /// both `is_expired` and `is_created_in_future`) is returned alongside the
+    /// timing so the caller can decide how to treat an out-of-window signature.
     ///
     /// RFC 9421 leaves enforcement of application requirements such as expiry
     /// to the application; this opt-in serves verifiers that need to parse and
@@ -1886,6 +1896,19 @@ mod tests {
                     Algorithm::HmacSha256
                 ))
             ));
+        }
+    }
+
+    #[test]
+    fn test_wba_innerlist_rejects_invalid_keyid_and_timestamps() {
+        for input in [
+            r#"sig1=("@authority");created=100;expires=200;keyid="";tag="web-bot-auth""#,
+            r#"sig1=("@authority");created="100";expires=200;keyid="k";tag="web-bot-auth""#,
+            r#"sig1=("@authority");created=100;expires="200";keyid="k";tag="web-bot-auth""#,
+            r#"sig1=("@authority");created=200;expires=100;keyid="k";tag="web-bot-auth""#,
+        ] {
+            let msg = TestMessage::new(input.into(), "sig1=:AAAA:".into());
+            assert!(WebBotAuthVerifier::parse(&msg).is_err(), "{input}");
         }
     }
 }
