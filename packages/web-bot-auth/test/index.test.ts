@@ -834,4 +834,34 @@ describe("ML-DSA-44", () => {
       ).rejects.toThrow("explicit label is required");
     }
   });
+
+  it("matches native toBase64 output in the btoa fallback for base64 and base64Url", async () => {
+    const { base64, base64Url } = await import("../src/base64");
+    const sample = new Uint8Array([0xfb, 0xff, 0xfe, 0x3e, 0x3f]);
+    const expectedB64 = "+//+Pj8=";
+    const expectedB64Url = "-__-Pj8";
+    expect(base64(sample)).toBe(expectedB64);
+    expect(base64Url(sample)).toBe(expectedB64Url);
+
+    const descriptor = Object.getOwnPropertyDescriptor(
+      Uint8Array.prototype,
+      "toBase64"
+    );
+    Object.defineProperty(Uint8Array.prototype, "toBase64", {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      expect(base64(sample)).toBe(expectedB64);
+      expect(base64Url(sample)).toBe(expectedB64Url);
+      expect(validateNonce(generateNonce())).toBe(true);
+    } finally {
+      if (descriptor !== undefined) {
+        Object.defineProperty(Uint8Array.prototype, "toBase64", descriptor);
+      } else {
+        Reflect.deleteProperty(Uint8Array.prototype, "toBase64");
+      }
+    }
+  });
 });
