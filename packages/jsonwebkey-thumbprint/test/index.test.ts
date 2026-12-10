@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { jwkThumbprint } from "../src";
+import { jwkThumbprint, jwkThumbprintPreCompute } from "../src";
 import vectors from "./fixtures/vectors.json";
 
 const hex_decode = (s: string) =>
@@ -49,5 +49,31 @@ describe("Parsing", () => {
     await expect(
       jwkThumbprint({ kty: "AKP", pub: "abc" }, hash, decode)
     ).rejects.toThrow("AKP JWK requires alg and pub");
+  });
+
+  it("rejects EC, OKP, and RSA JWKs with missing or non-string required members", () => {
+    expect(() =>
+      jwkThumbprintPreCompute({ kty: "EC", crv: "P-256", x: "a" })
+    ).toThrow("EC JWK requires crv, x, and y");
+    expect(() =>
+      jwkThumbprintPreCompute({ kty: "OKP", crv: "Ed25519" })
+    ).toThrow("OKP JWK requires crv and x");
+    expect(() => jwkThumbprintPreCompute({ kty: "RSA", e: "AQAB" })).toThrow(
+      "RSA JWK requires e and n"
+    );
+  });
+
+  it("JSON-escapes quotes and backslashes in JWK member values", () => {
+    const bytes = jwkThumbprintPreCompute({
+      kty: "OKP",
+      crv: 'Ed25519","x":"injected',
+      x: 'val\\ue"1',
+    });
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    expect(parsed).toEqual({
+      crv: 'Ed25519","x":"injected',
+      kty: "OKP",
+      x: 'val\\ue"1',
+    });
   });
 });
