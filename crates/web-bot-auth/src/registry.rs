@@ -193,9 +193,7 @@ fn valid_http_uri(uri: &str, scheme: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    !authority.is_empty()
-        && !uri.chars().any(char::is_whitespace)
-        && url::Url::parse(uri).is_ok()
+    !authority.is_empty() && !uri.chars().any(char::is_whitespace) && url::Url::parse(uri).is_ok()
 }
 
 fn valid_uri_with_scheme(uri: &str, scheme: &str) -> bool {
@@ -732,17 +730,22 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(with_ips.ips_uri.as_deref(), Some("https://example.com/ips.json"));
+        assert_eq!(
+            with_ips.ips_uri.as_deref(),
+            Some("https://example.com/ips.json")
+        );
 
         for bad_uri in [
             "http://example.com/ips.json",
             "https://example.com/has space",
             "https://[::1/bad",
         ] {
-            let json = format!(
-                r#"{{"jwks_uri":"https://example.com/jwks.json","ips_uri":"{bad_uri}"}}"#
+            let json =
+                format!(r#"{{"jwks_uri":"https://example.com/jwks.json","ips_uri":"{bad_uri}"}}"#);
+            assert!(
+                parse_signature_agent_card(&json, None).is_err(),
+                "{bad_uri}"
             );
-            assert!(parse_signature_agent_card(&json, None).is_err(), "{bad_uri}");
         }
     }
 }
