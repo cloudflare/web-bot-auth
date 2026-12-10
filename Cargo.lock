@@ -1410,6 +1410,7 @@ dependencies = [
  "indexmap",
  "serde",
  "serde_json",
+ "sfv",
  "time",
  "web-bot-auth",
 ]

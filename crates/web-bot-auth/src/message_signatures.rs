@@ -118,22 +118,10 @@ impl ParameterDetails {
     where
         F: FnOnce(&String) -> bool,
     {
+        let now = UtcDateTime::now().unix_timestamp();
         SecurityAdvisory {
-            is_expired: self.expires.map(|expires| {
-                if let Ok(expiry) = UtcDateTime::from_unix_timestamp(expires) {
-                    let now = UtcDateTime::now();
-                    return now >= expiry;
-                }
-
-                true
-            }),
-            is_created_in_future: self.created.map(|created| {
-                if let Ok(created_at) = UtcDateTime::from_unix_timestamp(created) {
-                    return UtcDateTime::now() < created_at;
-                }
-
-                true
-            }),
+            is_expired: self.expires.map(|expires| now >= expires),
+            is_created_in_future: self.created.map(|created| now < created),
             nonce_is_invalid: self.nonce.as_ref().map(nonce_validator),
         }
     }
@@ -150,11 +138,13 @@ impl TryFrom<sfv::InnerList> for SignatureBaseBuilder {
     fn try_from(value: sfv::InnerList) -> Result<Self, Self::Error> {
         let components = value
             .items
-            .iter()
-            .map(|item| (*item).clone().try_into())
+            .into_iter()
+            .map(TryInto::try_into)
             .collect::<Result<Vec<CoveredComponent>, ImplementationError>>()?;
         // RFC 9421 Section 2.5, step 2.1: each component identifier occurs only once.
-        if IndexSet::<&CoveredComponent>::from_iter(&components).len() != components.len() {
+        if components.len() > 1
+            && IndexSet::<&CoveredComponent>::from_iter(&components).len() != components.len()
+        {
             return Err(ImplementationError::ParsingError(
                 "duplicate covered component".to_string(),
             ));
@@ -168,39 +158,50 @@ impl TryFrom<sfv::InnerList> for SignatureBaseBuilder {
     }
 }
 
+fn normalize_http_field_value(value: &str) -> Result<String, ImplementationError> {
+    let trimmed = value.trim_ascii();
+    // Fast-path single-line headers to avoid invoking the obs-fold regex.
+    if !trimmed.contains("\r\n") {
+        return Ok(trimmed.to_owned());
+    }
+    String::from_utf8(
+        OBSOLETE_LINE_FOLDING
+            .replace_all(trimmed.as_bytes(), b" ")
+            .into_owned(),
+    )
+    .map_err(|_| ImplementationError::NonAsciiContentFound)
+}
+
+fn is_valid_field_content(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+}
+
 impl SignatureBaseBuilder {
     fn into_signature_base(
         self,
         message: &impl SignedMessage,
     ) -> Result<SignatureBase, ImplementationError> {
+        let mut components = IndexMap::with_capacity(self.components.len());
+        for component in self.components {
+            let mut values = message.lookup_component(&component);
+            let value = match (&component, values.len()) {
+                (CoveredComponent::HTTP(_), 1) => normalize_http_field_value(&values[0])?,
+                (CoveredComponent::HTTP(_), n) if n > 1 => {
+                    let mut normalized = Vec::with_capacity(n);
+                    for header_value in &values {
+                        normalized.push(normalize_http_field_value(header_value)?);
+                    }
+                    normalized.join(", ")
+                }
+                (CoveredComponent::Derived(_), 1) => values.swap_remove(0),
+                _ => return Err(ImplementationError::LookupError(component)),
+            };
+            components.insert(component, value);
+        }
         Ok(SignatureBase {
-            components: IndexMap::from_iter(
-                self.components
-                    .into_iter()
-                    .map(|component| match message.lookup_component(&component) {
-                        v if v.len() == 1 => Ok((component, v[0].to_owned())),
-                        v if v.len() > 1 && matches!(component, CoveredComponent::HTTP(_)) => {
-                            let mut register: Vec<String> = vec![];
-
-                            for header_value in v.into_iter() {
-                                register.push(
-                                    // replace leading / trailing whitespace and obsolete line folding,
-                                    // per HTTP message signature spec
-                                    String::from_utf8(
-                                        OBSOLETE_LINE_FOLDING
-                                            .replace_all(header_value.as_bytes().trim_ascii(), b" ")
-                                            .into_owned(),
-                                    )
-                                    .map_err(|_| ImplementationError::NonAsciiContentFound)?,
-                                );
-                            }
-
-                            Ok((component, register.join(", ")))
-                        }
-                        _ => Err(ImplementationError::LookupError(component)),
-                    })
-                    .collect::<Result<Vec<(CoveredComponent, String)>, ImplementationError>>()?,
-            ),
+            components,
             parameters: self.parameters,
         })
     }
@@ -219,11 +220,21 @@ impl SignatureBase {
     // Convert `SignatureBase` into its ASCII representation as well as the portion of
     // itself that corresponds to `@signature-params` line.
     fn into_ascii(self) -> Result<(String, String), ImplementationError> {
-        let mut output = String::new();
+        let estimated_len = self
+            .components
+            .values()
+            .map(|v| v.len() + 24)
+            .sum::<usize>()
+            + 128;
+        let mut output = String::with_capacity(estimated_len);
 
-        let mut signature_params_line_items: Vec<sfv::Item> = vec![];
+        let mut signature_params_line_items: Vec<sfv::Item> =
+            Vec::with_capacity(self.components.len());
 
         for (component, serialized_value) in self.components {
+            if !is_valid_field_content(&serialized_value) {
+                return Err(ImplementationError::NonAsciiContentFound);
+            }
             let sfv_item = match component {
                 CoveredComponent::HTTP(http) => sfv::Item::try_from(http)?,
                 CoveredComponent::Derived(derived) => sfv::Item::try_from(derived)?,
@@ -535,8 +546,12 @@ fn parse_signature_dictionary(
             "No `{field}` headers found"
         )));
     }
-    let combined = values.join(", ");
-    let (dictionary, labels) = sfv::Parser::new(&combined)
+    let combined: std::borrow::Cow<'_, str> = if values.len() == 1 {
+        std::borrow::Cow::Borrowed(&values[0])
+    } else {
+        std::borrow::Cow::Owned(values.join(", "))
+    };
+    let (dictionary, labels) = sfv::Parser::new(combined.as_ref())
         .parse_dictionary_with_visitor(CountingDictionary::default())
         .map_err(|e| ImplementationError::ParsingError(format!("Invalid `{field}` header: {e}")))?;
     if dictionary.len() != labels {
@@ -570,9 +585,9 @@ impl MessageVerifier {
     {
         let (signature_input, mut signature_header) = parse_signature_dictionaries(message)?;
         let (label, innerlist) = signature_input
-            .iter()
+            .into_iter()
             .filter_map(|(label, listentry)| match listentry {
-                sfv::ListEntry::InnerList(inner_list) => Some((label.clone(), inner_list.clone())),
+                sfv::ListEntry::InnerList(inner_list) => Some((label, inner_list)),
                 sfv::ListEntry::Item(_) => None,
             })
             .find(pick)
@@ -1191,5 +1206,50 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn single_valued_http_field_normalizes_whitespace_and_obs_fold() {
+        struct FoldedHeader;
+        impl SignedMessage for FoldedHeader {
+            fn lookup_component(&self, name: &CoveredComponent) -> Vec<String> {
+                match name {
+                    CoveredComponent::HTTP(HTTPField { name, .. }) => match name.as_str() {
+                        "signature" => vec!["sig1=:AAAA:".into()],
+                        "signature-input" => vec![r#"sig1=("x-test");created=1"#.into()],
+                        "x-test" => vec!["  foo \r\n\t bar  ".into()],
+                        _ => vec![],
+                    },
+                    _ => vec![],
+                }
+            }
+        }
+        let verifier = MessageVerifier::parse(&FoldedHeader, |(_, _)| true).unwrap();
+        let (base, _) = verifier.parsed.base.into_ascii().unwrap();
+        assert!(base.starts_with("\"x-test\": foo bar\n"), "{base}");
+    }
+
+    #[test]
+    fn signature_base_rejects_ascii_control_chars_and_allows_tab() {
+        let make_base = |val: &str| SignatureBase {
+            components: IndexMap::from_iter([(
+                CoveredComponent::HTTP(HTTPField {
+                    name: "x-test".into(),
+                    parameters: HTTPFieldParametersSet(vec![]),
+                }),
+                val.to_string(),
+            )]),
+            parameters: IndexMap::new().into(),
+        };
+        assert!(make_base("a\tb").into_ascii().is_ok());
+        for bad in ["a\nb", "a\rb", "a\0b", "a\x7fb"] {
+            assert!(
+                matches!(
+                    make_base(bad).into_ascii(),
+                    Err(ImplementationError::NonAsciiContentFound)
+                ),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }

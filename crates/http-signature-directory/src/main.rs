@@ -370,7 +370,7 @@ fn main() -> Result<(), String> {
             report_failure(&cli.url, &warnings, error_msg);
             eprintln!("This was the data the server sent back:");
             eprintln!("--- RAW RESPONSE BODY START ---");
-            println!("{}", body_text);
+            eprintln!("{}", body_text);
             eprintln!("--- RAW RESPONSE BODY END ---");
             return Err("JSON parsing failed".to_string());
         }
