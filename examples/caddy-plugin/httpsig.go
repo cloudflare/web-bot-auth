@@ -103,10 +103,13 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		return nil
 	}
 
-	if len(m.keyNets[keyID]) > 0 && !m.remoteIPAllowed(r.RemoteAddr, m.keyNets[keyID]) {
-		m.log().Info("IP not in allowlist", zap.String("remote_addr", r.RemoteAddr))
-		http.Error(w, "IP not allowed", http.StatusUnauthorized)
-		return nil
+	if len(m.keyNets[keyID]) > 0 {
+		addr := clientIP(r)
+		if !m.remoteIPAllowed(addr, m.keyNets[keyID]) {
+			m.log().Info("IP not in allowlist", zap.String("remote_addr", addr))
+			http.Error(w, "IP not allowed", http.StatusUnauthorized)
+			return nil
+		}
 	}
 	return next.ServeHTTP(w, r)
 }
@@ -147,6 +150,13 @@ func (m *Middleware) log() *zap.Logger {
 		return m.logger
 	}
 	return nopLogger
+}
+
+func clientIP(r *http.Request) string {
+	if ip, ok := caddyhttp.GetVar(r.Context(), caddyhttp.ClientIPVarKey).(string); ok && ip != "" {
+		return ip
+	}
+	return r.RemoteAddr
 }
 
 func (m *Middleware) remoteIPAllowed(remoteAddr string, nets []*net.IPNet) bool {
