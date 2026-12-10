@@ -144,7 +144,29 @@ pub enum Thumbprintable {
 #[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub struct JSONWebKeySet {
     /// List of keys contained in the set.
+    #[serde(deserialize_with = "skip_unknown_keys")]
     pub keys: Vec<Thumbprintable>,
+}
+
+fn skip_unknown_keys<'de, D>(deserializer: D) -> Result<Vec<Thumbprintable>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum MaybeKey {
+        Known(Thumbprintable),
+        Unknown {},
+    }
+
+    // RFC 7517 Section 5: ignore JWKs that are not understood.
+    Ok(Vec::<MaybeKey>::deserialize(deserializer)?
+        .into_iter()
+        .filter_map(|key| match key {
+            MaybeKey::Known(key) => Some(key),
+            MaybeKey::Unknown {} => None,
+        })
+        .collect())
 }
 
 impl Thumbprintable {
@@ -549,6 +571,22 @@ mod tests {
                 .is_ok()
         );
         assert!(keyring.get(&String::from("test-key-ed25519")).is_some());
+    }
+
+    #[test]
+    fn jwks_skips_keys_that_are_not_understood() {
+        let jwks: JSONWebKeySet = serde_json::from_str(r#"{"keys":[{"kty":"XYZ"},{"kty":"EC","crv":"P-256","x":"AA"},{"kty":"OKP","crv":"Ed25519","x":"JrQLj5P_89iXES9-vFgrIy29clF9CC_oPPsw3c5D0bs"}]}"#).unwrap();
+        assert_eq!(
+            jwks.keys,
+            vec![Thumbprintable::OKP {
+                crv: "Ed25519".to_string(),
+                x: "JrQLj5P_89iXES9-vFgrIy29clF9CC_oPPsw3c5D0bs".to_string(),
+            }]
+        );
+
+        for invalid in [r#"{"keys":[null]}"#, r#"{"keys":[[]]}"#] {
+            assert!(serde_json::from_str::<JSONWebKeySet>(invalid).is_err());
+        }
     }
 
     #[cfg(feature = "rust_crypto")]

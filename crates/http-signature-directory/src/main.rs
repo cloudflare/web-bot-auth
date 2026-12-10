@@ -149,13 +149,18 @@ fn parse_jwks(body: &[u8], well_known: bool) -> Result<JSONWebKeySet, String> {
         return Err("directory response is too large".into());
     }
     let value: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-    let jwks: JSONWebKeySet = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-    if jwks.keys.len() > 100 {
+    let jwks = JSONWebKeySet::deserialize(&value).map_err(|e| e.to_string())?;
+    let keys = value["keys"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if keys.len() > 100 {
         return Err("directory contains too many keys".into());
     }
-    if well_known && let Some(keys) = value.get("keys").and_then(serde_json::Value::as_array) {
-        for (raw, key) in keys.iter().zip(&jwks.keys) {
+    if well_known {
+        for raw in keys {
             if let Some(kid) = raw.get("kid")
+                && let Ok(key) = Thumbprintable::deserialize(raw)
                 && kid.as_str() != Some(key.b64_thumbprint().as_str())
             {
                 return Err("well-known JWK kid must match its thumbprint".into());
@@ -661,6 +666,10 @@ mod tests {
             let body = serde_json::to_vec(&value).unwrap();
             assert!(parse_jwks(&body, false).is_ok());
             assert!(parse_jwks(&body, true).is_err());
+
+            value["keys"][0]["kty"] = serde_json::json!("XYZ");
+            let body = serde_json::to_vec(&value).unwrap();
+            assert_eq!(parse_jwks(&body, true).unwrap().keys, keys.keys[1..]);
         }
     }
 }
