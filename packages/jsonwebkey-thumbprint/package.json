@@ -31,7 +31,7 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/cloudflare/web-bot-auth.git",
-    "directory": "packages/jwt-thumbprint"
+    "directory": "packages/jsonwebkey-thumbprint"
   },
   "keywords": [
     "jsonwebkey-thumbprint",
