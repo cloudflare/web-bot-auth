@@ -118,10 +118,20 @@ impl ParameterDetails {
     where
         F: FnOnce(&String) -> bool,
     {
-        let now = UtcDateTime::now().unix_timestamp();
+        let now = UtcDateTime::now();
         SecurityAdvisory {
-            is_expired: self.expires.map(|expires| now >= expires),
-            is_created_in_future: self.created.map(|created| now < created),
+            is_expired: self.expires.map(|expires| {
+                match UtcDateTime::from_unix_timestamp(expires) {
+                    Ok(expiry) => now >= expiry,
+                    Err(_) => true,
+                }
+            }),
+            is_created_in_future: self.created.map(
+                |created| match UtcDateTime::from_unix_timestamp(created) {
+                    Ok(created_at) => now < created_at,
+                    Err(_) => true,
+                },
+            ),
             nonce_is_invalid: self.nonce.as_ref().map(nonce_validator),
         }
     }
@@ -284,7 +294,10 @@ pub trait SignedMessage {
 /// and `Signature` header contents.
 pub trait UnsignedMessage {
     /// Obtain a list of covered components to be included. HTTP fields must be lowercased before
-    /// emitting. It is NOT RECOMMENDED to include `signature` and `signature-input` fields here.
+    /// emitting. `CoveredComponent::HTTP` values are trimmed of leading/trailing ASCII whitespace
+    /// and obsolete line folding, and all component values must contain only printable ASCII
+    /// (`0x20..=0x7e`) or horizontal tabs (`\t`).
+    /// It is NOT RECOMMENDED to include `signature` and `signature-input` fields here.
     /// For `key`, supply the serialized dictionary member value without its key
     /// or `=` (RFC 9421 Section 2.1.2).
     /// If signing a Web Bot Auth message, and `Signature-Agent` header is intended present, you MUST
@@ -387,7 +400,12 @@ impl MessageSigner {
         algorithm: Algorithm,
         signer: &(impl GenerateSignature + ?Sized),
     ) -> Result<(), ImplementationError> {
-        let components_to_cover = message.fetch_components_to_cover();
+        let mut components_to_cover = message.fetch_components_to_cover();
+        for (component, value) in &mut components_to_cover {
+            if matches!(component, CoveredComponent::HTTP(_)) {
+                *value = normalize_http_field_value(value)?;
+            }
+        }
         let mut sfv_parameters = sfv::Parameters::new();
 
         sfv_parameters.insert(
