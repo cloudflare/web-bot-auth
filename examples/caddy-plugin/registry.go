@@ -96,6 +96,14 @@ func (m *Middleware) addKeysFromCard(keys keySpecs, cardURL string, record func(
 		return
 	}
 
+	var allowedNets []*net.IPNet
+	if card.IPSUri != nil {
+		allowedNets = fetchAllowedNets(*card.IPSUri, record)
+		if len(allowedNets) == 0 {
+			return
+		}
+	}
+
 	cardKeys := card.Keys
 	if card.JWKSUri != nil {
 		var jwks JWKSResponse
@@ -107,8 +115,10 @@ func (m *Middleware) addKeysFromCard(keys keySpecs, cardURL string, record func(
 	}
 	keyIDs := addKeys(keys, cardKeys, cardURL, record)
 
-	if card.IPSUri != nil && len(keyIDs) > 0 {
-		m.addAllowedNets(*card.IPSUri, keyIDs, record)
+	if len(allowedNets) > 0 {
+		for _, keyID := range keyIDs {
+			m.keyNets[keyID] = append(m.keyNets[keyID], allowedNets...)
+		}
 	}
 }
 
@@ -129,11 +139,11 @@ func addKeys(keys keySpecs, jwks []json.RawMessage, source string, record func(s
 	return keyIDs
 }
 
-func (m *Middleware) addAllowedNets(ipsURL string, keyIDs []string, record func(string, error, ...zap.Field)) {
+func fetchAllowedNets(ipsURL string, record func(string, error, ...zap.Field)) []*net.IPNet {
 	var ipList JAFARIPList
 	if err := fetchHTTPSJSON(ipsURL, &ipList); err != nil {
 		record("failed to fetch ips_uri", err, zap.String("url", ipsURL))
-		return
+		return nil
 	}
 
 	nets := []*net.IPNet{}
@@ -149,9 +159,11 @@ func (m *Middleware) addAllowedNets(ipsURL string, keyIDs []string, record func(
 		}
 		nets = append(nets, ipNet)
 	}
-	for _, keyID := range keyIDs {
-		m.keyNets[keyID] = append(m.keyNets[keyID], nets...)
+	if len(nets) == 0 {
+		record("no valid CIDRs found in ips_uri", nil, zap.String("url", ipsURL))
+		return nil
 	}
+	return nets
 }
 
 func stripRegistryComment(line string) string {

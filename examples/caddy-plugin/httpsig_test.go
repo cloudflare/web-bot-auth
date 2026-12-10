@@ -15,6 +15,9 @@
 package httpsig
 
 import (
+	"context"
+	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,6 +25,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"go.uber.org/zap"
 )
 
 func TestServeHTTPWithoutValidatorReturnsUnavailable(t *testing.T) {
@@ -85,5 +89,78 @@ func TestStripRegistryComment(t *testing.T) {
 	line := stripRegistryComment("https://example.com/card # comment")
 	if line != "https://example.com/card" {
 		t.Fatalf("line = %q", line)
+	}
+}
+
+func TestServeHTTPUsesTrustedClientIPVar(t *testing.T) {
+	validator, privateKey, keyID := newTestValidator(t)
+	_, allowedNet, err := net.ParseCIDR("203.0.113.0/24")
+	if err != nil {
+		t.Fatalf("parse CIDR: %v", err)
+	}
+	middleware := Middleware{
+		validator: validator,
+		keyNets:   map[string][]*net.IPNet{keyID: {allowedNet}},
+	}
+
+	req := signedRequest(t, privateKey, keyID)
+	req.RemoteAddr = "10.0.0.1:12345"
+	ctx := context.WithValue(req.Context(), caddyhttp.VarsCtxKey, map[string]any{
+		caddyhttp.ClientIPVarKey: "203.0.113.42",
+	})
+	req = req.WithContext(ctx)
+
+	called := false
+	recorder := httptest.NewRecorder()
+	err = middleware.ServeHTTP(recorder, req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+		called = true
+		return nil
+	}))
+	if err != nil {
+		t.Fatalf("serve http: %v", err)
+	}
+	if !called || recorder.Code != http.StatusOK {
+		t.Fatalf("called=%v status=%d, want next handler to run with 200", called, recorder.Code)
+	}
+}
+
+func TestAddKeysFromCardFailsClosedOnInvalidIPSURI(t *testing.T) {
+	jwk, _, _ := testJWK(t)
+	for _, tc := range []struct {
+		name      string
+		ipsStatus int
+		ipsBody   string
+	}{
+		{name: "fetch failure", ipsStatus: http.StatusInternalServerError, ipsBody: ""},
+		{name: "empty CIDRs", ipsStatus: http.StatusOK, ipsBody: `{"prefixes":[{"ipv4Prefix":"not-a-cidr"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var server *httptest.Server
+			server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/card":
+					ipsURI := server.URL + "/ips.json"
+					_ = json.NewEncoder(w).Encode(SignatureAgentCard{
+						IPSUri: &ipsURI,
+						Keys:   []json.RawMessage{jwk},
+					})
+				case "/ips.json":
+					w.WriteHeader(tc.ipsStatus)
+					_, _ = w.Write([]byte(tc.ipsBody))
+				}
+			}))
+			defer server.Close()
+
+			origClient := provisioningHTTPClient
+			provisioningHTTPClient = server.Client()
+			t.Cleanup(func() { provisioningHTTPClient = origClient })
+
+			middleware := Middleware{keyNets: map[string][]*net.IPNet{}}
+			keys := keySpecs{}
+			middleware.addKeysFromCard(keys, server.URL+"/card", func(string, error, ...zap.Field) {})
+			if len(keys) != 0 {
+				t.Fatalf("len(keys) = %d, want 0 when ips_uri fails or has no valid CIDRs", len(keys))
+			}
+		})
 	}
 }
