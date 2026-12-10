@@ -16,11 +16,25 @@ const RFC_9421_ED25519_TEST_KEY = {
   x: "JrQLj5P_89iXES9-vFgrIy29clF9CC_oPPsw3c5D0bs",
 };
 
+let cachedSignerKey: string | undefined;
+let cachedSigner: ReturnType<typeof signerFromJWK> | undefined;
+
+function getSigner(rawJwk?: string): ReturnType<typeof signerFromJWK> {
+  const key = rawJwk ?? "";
+  if (cachedSigner === undefined || cachedSignerKey !== key) {
+    const parsed = rawJwk ? JSON.parse(rawJwk) : RFC_9421_ED25519_TEST_KEY;
+    cachedSignerKey = key;
+    cachedSigner = signerFromJWK(parsed).catch((err) => {
+      cachedSigner = undefined;
+      throw err;
+    });
+  }
+  return cachedSigner;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const signer = await signerFromJWK(
-      env.JWK ? JSON.parse(env.JWK) : RFC_9421_ED25519_TEST_KEY
-    );
+    const signer = await getSigner(env.JWK);
     const outgoing = new Request(env.TARGET, request);
     outgoing.headers.set(
       SIGNATURE_AGENT_HEADER,

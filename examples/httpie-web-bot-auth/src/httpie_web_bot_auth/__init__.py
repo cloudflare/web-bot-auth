@@ -32,6 +32,14 @@ def _strip_redirect_signatures(response: Response, **kwargs: object) -> Response
 
 
 class WebBotAuthAdapter(HTTPAdapter):
+    _cached_key: tuple[str, t.Any] | None = None
+
+    def _load_key(self, wba_key_path: str) -> t.Any:
+        if self._cached_key is None or self._cached_key[0] != wba_key_path:
+            with open(wba_key_path, "r") as key_file:
+                self._cached_key = (wba_key_path, json.load(key_file))
+        return self._cached_key[1]
+
     def send(self, request: t.Any, **kwargs: t.Any) -> t.Any:
         """
         Intercepts the request, adds the signature header, and sends it.
@@ -43,8 +51,7 @@ class WebBotAuthAdapter(HTTPAdapter):
                 "HTTPIE_WBA_KEY environment variable not set. Please set it to a path to your Ed25519 private key in JWK format."
             )
 
-        with open(wba_key_path, "r") as key_file:
-            key = json.load(key_file)
+        key = self._load_key(wba_key_path)
 
         wba = BotAuth(
             [key],
