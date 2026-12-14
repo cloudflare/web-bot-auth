@@ -185,7 +185,9 @@ function requestHeader(
     let result: string | undefined;
     for (const field of request.fields) {
       if (field.name.toLowerCase() !== name) continue;
-      const value = field.value.replace(/\r\n[\t ]+/g, " ").trim();
+      const value = field.value
+        .replace(/[\t ]*\r\n[\t ]+/g, " ")
+        .replace(/^[\t ]+|[\t ]+$/g, "");
       result = result === undefined ? value : `${result}, ${value}`;
     }
     return result;

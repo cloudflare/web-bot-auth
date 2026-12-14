@@ -441,9 +441,12 @@ function snapshotMessage(message: SignatureMessage): MessageSnapshot {
   };
 }
 
+// RFC 9421, Section 2.1: strip leading and trailing whitespace and replace
+// obsolete line folding with a single space. RFC 9112, Section 5.2 defines
+// obs-fold as OWS CRLF RWS, where OWS and RWS are SP and HTAB.
 function normalizeFieldValue(value: string): string {
   if (value.includes("\r")) {
-    value = value.replace(/\r\n[\t ]+/g, " ");
+    value = value.replace(/[\t ]*\r\n[\t ]+/g, " ");
   }
   const len = value.length;
   if (len === 0) return value;
