@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use serde::Deserialize;
+use sfv::FieldType;
 use web_bot_auth::{
     SignatureAgentLink, WebBotAuthVerifier,
     components::{CoveredComponent, DerivedComponent, HTTPField, HTTPFieldParameters},
@@ -36,13 +37,15 @@ impl SignedMessage for MySignedMsg {
             CoveredComponent::HTTP(HTTPField { name, parameters }) => {
                 match (name.as_str(), parameters.0.as_slice()) {
                     ("signature-agent", []) => vec![self.signature_agent.clone()],
-                    // E.2.1 contains one dictionary member. `key` selects its value.
-                    ("signature-agent", [HTTPFieldParameters::Key(key)]) if key == "sig2" => self
-                        .signature_agent
-                        .strip_prefix("sig2=")
-                        .map(str::to_owned)
-                        .into_iter()
-                        .collect(),
+                    ("signature-agent", [HTTPFieldParameters::Key(key)]) => {
+                        sfv::Parser::new(&self.signature_agent)
+                            .parse_dictionary::<sfv::Dictionary>()
+                            .ok()
+                            .and_then(|mut dict| dict.shift_remove(key.as_str()))
+                            .and_then(|entry| sfv::List::from(vec![entry]).serialize())
+                            .into_iter()
+                            .collect()
+                    }
                     ("signature", []) => vec![self.signature.clone()],
                     ("signature-input", []) => vec![self.signature_input.clone()],
                     _ => vec![],
