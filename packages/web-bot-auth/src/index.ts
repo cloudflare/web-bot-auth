@@ -200,7 +200,11 @@ function requestHeader(
   if ("kind" in request) {
     const values = request.fields
       .filter((field) => field.name.toLowerCase() === name)
-      .map((field) => field.value.replace(/\r\n[\t ]+/g, " ").trim());
+      .map((field) =>
+        field.value
+          .replace(/[\t ]*\r\n[\t ]+/g, " ")
+          .replace(/^[\t ]+|[\t ]+$/g, "")
+      );
     return values.length === 0 ? undefined : values.join(", ");
   }
   return request.headers.get(name) ?? undefined;

@@ -314,10 +314,8 @@ function copyFields(
       if (!fieldNamePattern.test(name)) {
         fail(SignatureErrorCode.MalformedField, `Invalid field name ${name}`);
       }
-      return Object.freeze({
-        name: name.toLowerCase(),
-        value: normalizeFieldValue(value),
-      });
+      // Values are normalized once, in extractField, as for Fetch messages.
+      return Object.freeze({ name: name.toLowerCase(), value });
     })
   );
 }
@@ -395,8 +393,13 @@ function snapshotMessage(message: SignatureMessage): MessageSnapshot {
   });
 }
 
+// RFC 9421, Section 2.1: strip leading and trailing whitespace and replace
+// obsolete line folding with a single space. RFC 9112, Section 5.2 defines
+// obs-fold as OWS CRLF RWS, where OWS and RWS are SP and HTAB.
 function normalizeFieldValue(value: string): string {
-  return value.replace(/\r\n[\t ]+/g, " ").replace(/^[\t ]+|[\t ]+$/g, "");
+  return value
+    .replace(/[\t ]*\r\n[\t ]+/g, " ")
+    .replace(/^[\t ]+|[\t ]+$/g, "");
 }
 
 function validateAscii(value: string, location: string): void {
