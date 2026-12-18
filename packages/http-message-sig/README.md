@@ -19,6 +19,7 @@ Signatures for TypeScript.
 | Synchronous signing                        | Yes                                                                                                |
 | Explicit verification policy               | Required                                                                                           |
 | WebCrypto providers                        | Ed25519, ML-DSA-44, and RSA-PSS with SHA-512                                                       |
+| Content digests (`content-digest`)         | Yes, SHA-256 and SHA-512                                                                           |
 
 ## Signing
 
@@ -65,6 +66,20 @@ const verified = await verifySignature(request, {
 The resolver candidate is untrusted until cryptographic verification succeeds.
 The optional policy `validate` callback receives authenticated data and runs
 only after successful cryptographic verification.
+
+## Content-Digest
+
+```typescript
+import { createContentDigest, verifyContentDigest } from "http-message-sig";
+
+headers.set("content-digest", await createContentDigest(body));
+
+await verifyContentDigest(request.headers.get("content-digest"), bytes);
+```
+
+`verifyContentDigest` requires every `sha-256` and `sha-512` digest in the field
+to match and ignores other algorithms. Pass the content bytes as sent, before
+any `Content-Encoding` is decoded, and cover `content-digest` in the signature.
 
 ## Limitations
 
