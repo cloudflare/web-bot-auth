@@ -83,13 +83,52 @@ function stringArray(value: unknown, field: string): string[] | undefined {
   return output;
 }
 
+// Cards keep the raw string, but URL parsing repairs whitespace, missing
+// slashes and backslashes. Check the raw string the way the Rust crate does,
+// then make sure it parses. \p{White_Space} matches Rust's char::is_whitespace.
+const WHITESPACE = /\p{White_Space}/u;
+// RFC 3986 §3.1, followed by at least one character.
+const URI_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:./s;
+
+function canParseURL(uri: string): boolean {
+  try {
+    new URL(uri);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasProtocol(uri: string, protocol: string): boolean {
+  return (
+    uri.length > protocol.length &&
+    uri.slice(0, protocol.length).toLowerCase() === protocol
+  );
+}
+
+function isURLWithProtocol(uri: string, protocol: string): boolean {
+  if (WHITESPACE.test(uri) || !hasProtocol(uri, protocol)) {
+    return false;
+  }
+  // Check the raw authority before URL parsing can repair it (RFC 3986 §3.2).
+  if (
+    (protocol === "http:" || protocol === "https:") &&
+    !/^\/\/[^/\\?#]/.test(uri.slice(protocol.length))
+  ) {
+    return false;
+  }
+  return canParseURL(uri);
+}
+
 function uriArray(value: unknown, field: string): string[] | undefined {
   const values = stringArray(value, field);
   if (values === undefined) {
     return undefined;
   }
   for (const uri of values) {
-    new URL(uri);
+    if (WHITESPACE.test(uri) || !URI_SCHEME.test(uri) || !canParseURL(uri)) {
+      throw new Error(`${field} must be URIs`);
+    }
   }
   return values;
 }
@@ -103,8 +142,9 @@ function urlValue(
   if (parsed === undefined) {
     return undefined;
   }
-  const url = new URL(parsed);
-  if (!allowedProtocols.includes(url.protocol)) {
+  if (
+    !allowedProtocols.some((protocol) => isURLWithProtocol(parsed, protocol))
+  ) {
     throw new Error(`${field} must use one of: ${allowedProtocols.join(", ")}`);
   }
   return parsed;

@@ -180,8 +180,9 @@ pub struct SignatureAgentCard {
 }
 
 fn has_scheme(uri: &str, scheme: &str) -> bool {
-    uri.strip_prefix(scheme)
-        .is_some_and(|rest| !rest.is_empty())
+    uri.get(..scheme.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+        && uri.len() > scheme.len()
 }
 
 fn valid_special_uri(uri: &str, scheme: &str) -> bool {
@@ -209,8 +210,14 @@ fn valid_uri_with_scheme(uri: &str, scheme: &str) -> bool {
 }
 
 fn has_any_scheme(uri: &str) -> bool {
+    // RFC 3986 §3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
     uri.split_once(':').is_some_and(|(scheme, rest)| {
-        !scheme.is_empty() && !rest.is_empty() && !uri.chars().any(char::is_whitespace)
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && !rest.is_empty()
+            && !uri.chars().any(char::is_whitespace)
     })
 }
 
@@ -736,6 +743,40 @@ mod tests {
                 parse_signature_agent_card(&json, None).is_err(),
                 "{bad_uri}"
             );
+        }
+    }
+
+    #[test]
+    fn data_scheme_is_case_insensitive() {
+        let card = parse_signature_agent_card(
+            r#"{"jwks_uri":"https://example.com/jwks.json","logo_uri":"DATA:image/png;base64,AAAA"}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(card.logo_uri.as_deref(), Some("DATA:image/png;base64,AAAA"));
+
+        let error = parse_registry("DATA:application/json,{}\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("inline signature agent cards are not supported"));
+    }
+
+    #[test]
+    fn contacts_need_an_rfc3986_scheme() {
+        for contact in ["1x:abc", "+x:abc", "a b:c", ":abc", "mailto:"] {
+            let json = format!(
+                r#"{{"jwks_uri":"https://example.com/jwks.json","contacts":["{contact}"]}}"#
+            );
+            assert!(
+                parse_signature_agent_card(&json, None).is_err(),
+                "{contact}"
+            );
+        }
+        for contact in ["mailto:bot@example.com", "tel:+1-555-0100", "x-a.b+c:d"] {
+            let json = format!(
+                r#"{{"jwks_uri":"https://example.com/jwks.json","contacts":["{contact}"]}}"#
+            );
+            parse_signature_agent_card(&json, None).unwrap();
         }
     }
 }
