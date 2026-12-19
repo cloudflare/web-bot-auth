@@ -1,5 +1,6 @@
 import { webcrypto } from "http-message-sig";
 import { jwkThumbprint as jwkToKeyID } from "jsonwebkey-thumbprint";
+import { base64Url } from "./base64";
 import type {
   WebBotAlgorithm,
   WebBotJsonWebKey,
@@ -7,18 +8,11 @@ import type {
   WebBotVerifier,
 } from "./index";
 
-function base64Url(buffer: ArrayBuffer): string {
-  return btoa(String.fromCharCode(...new Uint8Array(buffer)))
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
-}
-
 async function keyid(jwk: WebBotJsonWebKey): Promise<string> {
   return jwkToKeyID(
     jwk,
     (value) => crypto.subtle.digest("SHA-256", value),
-    base64Url
+    (buffer) => base64Url(new Uint8Array(buffer))
   );
 }
 
