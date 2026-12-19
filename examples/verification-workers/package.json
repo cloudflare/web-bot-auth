@@ -11,8 +11,8 @@
 		"cf-typegen": "wrangler types"
 	},
 	"devDependencies": {
-		"@cloudflare/vitest-plugin": "^1.10.2",
+		"@cloudflare/vitest-plugin": "^1.12.1",
 		"@cloudflare/workers-types": "^5.20261201.1",
-		"wrangler": "^4.170.0"
+		"wrangler": "^4.175.0"
 	}
 }

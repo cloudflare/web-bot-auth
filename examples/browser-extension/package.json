@@ -28,9 +28,9 @@
   },
   "homepage": "https://github.com/cloudflareresearch/web-bot-auth#readme",
   "devDependencies": {
-    "@types/chrome": "0.3.9",
+    "@types/chrome": "0.3.10",
     "@types/libsodium-wrappers": "0.8.2",
-    "crx": "5.0.1",
+    "crx": "6.0.0",
     "http-server": "14.1.1",
     "libsodium-wrappers": "0.8.4"
   }
