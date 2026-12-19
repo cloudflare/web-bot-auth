@@ -56,6 +56,21 @@ When a request carries `Signature-Agent` as a Dictionary, the plugin requires th
 
 This software has not been audited. Please use at your sole discretion.
 
+### IP allowlists behind a proxy
+
+When a signature-agent card has an `ips_uri`, the plugin checks the client address that Caddy has already resolved (`{client_ip}`). With no `trusted_proxies`, this is the address of the connecting peer. If Caddy runs behind a load balancer or CDN, list its ranges in `trusted_proxies` and also set `trusted_proxies_strict`:
+
+```caddyfile
+{
+	servers {
+		trusted_proxies static <load balancer ranges>
+		trusted_proxies_strict
+	}
+}
+```
+
+Without `trusted_proxies_strict`, Caddy reads `X-Forwarded-For` from the left and uses the first address that is not a trusted proxy. Proxies that append to the header leave the client's own entries on the left, so a holder of a valid key can put an allowed address first and pass the allowlist. With `trusted_proxies_strict`, Caddy reads the header from the right, starting with the address your load balancer added. See [`trusted_proxies_strict`](https://caddyserver.com/docs/caddyfile/options#trusted-proxies-strict) in the Caddy documentation.
+
 ## License
 
 This project is under the Apache 2.0 license.
