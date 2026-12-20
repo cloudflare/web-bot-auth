@@ -27,6 +27,11 @@ jobs:
       - run: npm run build
       - run: npm run lint
       - run: npm run test
+      - name: Check test vectors are up to date
+        run: |
+          npm run generate-test-vectors -w web-bot-auth
+          git add -N packages/web-bot-auth/test/test_data
+          git diff --exit-code -I'^[[:space:]]*"[Ss]ignature": ' -- packages/web-bot-auth/test/test_data
 
   test-go:
     name: Test Go examples
