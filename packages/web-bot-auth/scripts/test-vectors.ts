@@ -500,6 +500,44 @@ const cardVectors: SignatureAgentCardVector[] = [
       jwks_uri: "https://example.com/jwks.json",
     },
   },
+  {
+    name: "rfc9309-compliance-boolean",
+    url: "https://example.com/bot",
+    valid: true,
+    card: {
+      client_id: "https://example.com/bot",
+      jwks_uri: "https://example.com/jwks.json",
+      web_bot_auth: {
+        "rfc9309-compliance": false,
+      },
+    },
+  },
+  {
+    name: "rfc9309-compliance-array",
+    url: "https://example.com/bot",
+    valid: false,
+    error: "rfc9309-compliance must be a boolean",
+    card: {
+      client_id: "https://example.com/bot",
+      jwks_uri: "https://example.com/jwks.json",
+      web_bot_auth: {
+        "rfc9309-compliance": ["User-Agent", "Disallow"],
+      },
+    },
+  },
+  {
+    name: "rfc9309-compliance-null",
+    url: "https://example.com/bot",
+    valid: false,
+    error: "rfc9309-compliance must be a boolean",
+    card: {
+      client_id: "https://example.com/bot",
+      jwks_uri: "https://example.com/jwks.json",
+      web_bot_auth: {
+        "rfc9309-compliance": null,
+      },
+    },
+  },
 ];
 
 const outputDirectory = process.argv[2];
