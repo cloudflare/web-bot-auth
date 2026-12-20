@@ -4,6 +4,6 @@
   "compatibility_date": "2026-09-03",
   "vars": {
     "TARGET": "https://http-message-signatures-example.research.cloudflare.com/debug",
-    "SIGNATURE_AGENT": "https://http-message-signatures-example.research.cloudflare.com",
+    "SIGNATURE_AGENT": "https://http-message-signatures-example.research.cloudflare.com/.well-known/http-message-signatures-directory",
   },
 }

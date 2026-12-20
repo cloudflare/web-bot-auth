@@ -1,6 +1,11 @@
-import { jwkToKeyID, signSync, type WebBotSignerSync } from "web-bot-auth";
+import {
+  HTTP_MESSAGE_SIGNATURES_DIRECTORY,
+  jwkToKeyID,
+  signSync,
+  type WebBotSignerSync,
+} from "web-bot-auth";
 import _sodium from "libsodium-wrappers";
-import jwk from "../../rfc9421-keys/ed25519.json" assert { type: "json" };
+import jwk from "../../rfc9421-keys/ed25519.json" with { type: "json" };
 
 function base64Url(buffer: ArrayBuffer): string {
   return btoa(String.fromCharCode(...new Uint8Array(buffer)))
@@ -9,23 +14,17 @@ function base64Url(buffer: ArrayBuffer): string {
     .replace(/=+$/, "");
 }
 
-await _sodium.ready;
-const KEY_ID = await jwkToKeyID(
-  jwk,
-  (value) => crypto.subtle.digest("SHA-256", value),
-  base64Url
-);
-
 const MAX_AGE_IN_MS = 1000 * 60 * 60; // 1 hour
-const SIGNATURE_AGENT =
-  "https://http-message-signatures-example.research.cloudflare.com";
+// The Signature-Agent member is the URL of the key directory itself.
+const SIGNATURE_AGENT = `https://http-message-signatures-example.research.cloudflare.com${HTTP_MESSAGE_SIGNATURES_DIRECTORY}`;
 
 class Ed25519Signer implements WebBotSignerSync {
   public readonly algorithm = "ed25519";
-  public readonly keyid = KEY_ID;
+  public readonly keyid: string;
   private privateKey: Uint8Array<ArrayBuffer>;
 
-  constructor(jwk: JsonWebKey) {
+  constructor(jwk: JsonWebKey, keyid: string) {
+    this.keyid = keyid;
     const sodium = _sodium;
     if (jwk.d === undefined || jwk.x === undefined) {
       throw new Error("Ed25519 JWK must contain d and x");
@@ -54,10 +53,35 @@ class Ed25519Signer implements WebBotSignerSync {
   }
 }
 
-const signer = new Ed25519Signer(jwk);
+// Service workers do not allow top-level await, and Chrome dispatches events
+// once the script has run, so listeners must be registered synchronously.
+// libsodium only becomes usable after an asynchronous WebAssembly setup.
+// The signer is therefore created in the background, and the listener signs
+// once it is ready.
+let signer: Ed25519Signer | undefined;
+const signerReady = (async () => {
+  await _sodium.ready;
+  const keyid = await jwkToKeyID(
+    jwk,
+    (value) => crypto.subtle.digest("SHA-256", value),
+    base64Url
+  );
+  signer = new Ed25519Signer(jwk, keyid);
+})();
+signerReady.catch((error) => {
+  console.error("Failed to set up the request signer", error);
+});
 
 chrome.webRequest.onBeforeSendHeaders.addListener(
   function (details) {
+    // A blocking listener must answer synchronously. Until the signer is
+    // ready, which can happen on the request that wakes the service worker,
+    // the request goes out unchanged.
+    if (signer === undefined) {
+      console.warn(`Signer not ready, sending ${details.url} unsigned`);
+      return {};
+    }
+
     details.requestHeaders?.push({
       name: "Signature-Agent",
       value: `sig1="${SIGNATURE_AGENT}"`,
