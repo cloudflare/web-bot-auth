@@ -7,5 +7,6 @@ export const webcrypto = Object.freeze({
 });
 
 export * from "./core";
+export * from "./digest";
 export * from "./errors";
 export * from "./types";
