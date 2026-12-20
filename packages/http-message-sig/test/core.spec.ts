@@ -403,6 +403,34 @@ describe("createSignature", () => {
     });
   });
 
+  it.each([
+    // RFC 9421, Section 2.1 example.
+    ["Obsolete\r\n    line folding.", "Obsolete line folding."],
+    // RFC 9112, Section 5.2: obs-fold = OWS CRLF RWS.
+    ["foo \r\n bar", "foo bar"],
+    ["foo\t\r\n\tbar", "foo bar"],
+    [" \tfoo bar\t ", "foo bar"],
+  ])("normalizes descriptor field %j to %j", async (value, expected) => {
+    const { base } = await signed(
+      { ...request, fields: [{ name: "x-test", value }] },
+      ["x-test"]
+    );
+    expect(new TextDecoder().decode(base)).toContain(`"x-test": ${expected}\n`);
+  });
+
+  it.each([
+    // A CRLF that is not followed by SP or HTAB is not obs-fold.
+    "foo\r\n\r\n bar",
+    "foo\r\nbar",
+    // Only SP and HTAB are trimmed, as in the Rust crate.
+    "foo\f",
+    "\nfoo",
+  ])("rejects descriptor field %j", async (value) => {
+    await expect(
+      signed({ ...request, fields: [{ name: "x-test", value }] }, ["x-test"])
+    ).rejects.toMatchObject({ code: SignatureErrorCode.MalformedField });
+  });
+
   it("rejects descriptor injection and invalid status values", async () => {
     await expect(
       createSignature(
