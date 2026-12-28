@@ -24,7 +24,7 @@ function getSigner(rawJwk?: string): ReturnType<typeof signerFromJWK> {
   if (cachedSigner === undefined || cachedSignerKey !== key) {
     const parsed = rawJwk ? JSON.parse(rawJwk) : RFC_9421_ED25519_TEST_KEY;
     cachedSignerKey = key;
-    cachedSigner = signerFromJWK(parsed).catch((err) => {
+    cachedSigner = signerFromJWK(parsed).catch((err: unknown) => {
       cachedSigner = undefined;
       throw err;
     });

@@ -3,7 +3,7 @@ import { jwkThumbprint, jwkThumbprintPreCompute } from "../src";
 import vectors from "./fixtures/vectors.json";
 
 const hex_decode = (s: string) =>
-  Uint8Array.from(s.match(/.{1,2}/g)!.map((b) => parseInt(b, 16)));
+  Uint8Array.from(s.match(/.{1,2}/g)!.map((b) => Number.parseInt(b, 16)));
 
 const u8ToB64 = (u: Uint8Array) => btoa(String.fromCharCode(...u));
 

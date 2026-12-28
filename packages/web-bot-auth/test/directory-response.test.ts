@@ -1,4 +1,5 @@
 import { component, verifySignature } from "http-message-sig";
+import type { RequestDescriptor, ResponseDescriptor } from "http-message-sig";
 import { describe, expect, it } from "vitest";
 import { base64 } from "../src/base64";
 import { verifierFromJWK } from "../src/crypto";
@@ -22,7 +23,7 @@ describe.each(vectors)("directory response vector: $name", (vector) => {
         name,
         value,
       })),
-    } satisfies import("http-message-sig").RequestDescriptor;
+    } satisfies RequestDescriptor;
     const response = {
       kind: "response",
       status: vector.response.status,
@@ -31,7 +32,7 @@ describe.each(vectors)("directory response vector: $name", (vector) => {
         value,
       })),
       request,
-    } satisfies import("http-message-sig").ResponseDescriptor;
+    } satisfies ResponseDescriptor;
     const publicKeys =
       "public_keys" in vector && vector.public_keys !== undefined
         ? vector.public_keys

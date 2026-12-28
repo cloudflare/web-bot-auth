@@ -26,7 +26,7 @@ function makePolicy(extensionID) {
     fs.mkdirSync(policyPath, { recursive: true });
   }
 
-  for (let fileName of ["com.google.Chrome.managed.plist", "policy.json"]) {
+  for (const fileName of ["com.google.Chrome.managed.plist", "policy.json"]) {
     const template = fs.readFileSync(
       path.join(policyPath, fileName + ".templ"),
       "utf8"

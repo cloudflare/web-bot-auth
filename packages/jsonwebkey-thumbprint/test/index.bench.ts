@@ -45,10 +45,7 @@ const randomKeys = async (num: number, alg: string) => {
       default:
         throw new Error("Unsupported key type");
     }
-    const jwk = (await crypto.subtle.exportKey(
-      "jwk",
-      keypair.publicKey
-    )) as JsonWebKey;
+    const jwk = await crypto.subtle.exportKey("jwk", keypair.publicKey);
     values.push(jwk);
   }
   return values;

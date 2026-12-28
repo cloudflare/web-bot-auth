@@ -1,4 +1,5 @@
 import { appendSignature, createSignature, component } from "http-message-sig";
+import type { RequestDescriptor, ResponseDescriptor } from "http-message-sig";
 import { describe, expect, it, vi } from "vitest";
 import {
   generateNonce,
@@ -485,13 +486,13 @@ describe("Signature-Agent coverage", () => {
       fields: [
         { name: "signature-agent", value: 'sig1="https://bot.example"' },
       ],
-    } satisfies import("http-message-sig").RequestDescriptor;
+    } satisfies RequestDescriptor;
     const response = {
       kind: "response",
       status: 200,
       fields: [],
       request: requestDescriptor,
-    } satisfies import("http-message-sig").ResponseDescriptor;
+    } satisfies ResponseDescriptor;
     const fields = await createSignature(response, {
       signer,
       components: [

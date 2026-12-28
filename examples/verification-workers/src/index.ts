@@ -14,7 +14,7 @@
 
 import {
 	HTTP_MESSAGE_SIGNATURES_DIRECTORY,
-	SignatureAgentCard,
+	type SignatureAgentCard,
 	jwkToKeyID,
 	listSignatures,
 	type SignatureAgentEntry,
@@ -542,7 +542,7 @@ async function debugVerify(request: Request, env: Env): Promise<Response> {
 	if (request.headers.get("Signature") === null) {
 		return Response.json({ status: "neutral", request: { signatures: [] } });
 	}
-	let signatures: ReturnType<typeof listSignatures> = [];
+	let signatures: ReturnType<typeof listSignatures>;
 	try {
 		signatures = listSignatures(request);
 	} catch {
