@@ -1,6 +1,6 @@
 import { component, verifySignature } from "http-message-sig";
 import type { RequestDescriptor, ResponseDescriptor } from "http-message-sig";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 import { base64 } from "../src/base64";
 import { verifierFromJWK } from "../src/crypto";
 import vectors from "./test_data/web_bot_auth_directory_response_v1.json";

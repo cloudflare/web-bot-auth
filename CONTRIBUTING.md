@@ -50,6 +50,15 @@ cargo +stable fmt --workspace -- --check
 cargo +stable clippy --workspace --all-features --all-targets -- -D warnings
 ```
 
+TypeScript code uses [Vite+](https://viteplus.dev), configured in [`vite.config.ts`](./vite.config.ts).
+Lint is type-aware and reads the built packages, so build first:
+
+```bash
+npm run build
+npm run lint
+npm run format # fixes formatting and lint
+```
+
 ### Style
 
 Additionally, we settled on a three-block use declaration format.

@@ -1,4 +1,4 @@
-import { test } from "vitest";
+import { test } from "vite-plus/test";
 import * as thumbprint from "../src";
 
 // Bind exports locally so module runner getters do not skew the results.

@@ -9,26 +9,28 @@
   "author": "Thibault Meunier",
   "private": true,
   "scripts": {
-    "bench": "npm run build && vitest bench --run --reporter=verbose",
+    "bench": "npm run build && vp test bench --run --reporter=verbose",
     "bench:trace": "npm run build && node bench/trace.mjs",
     "build": "npm run build -w http-message-sig -w jsonwebkey-thumbprint -w web-bot-auth",
-    "format": "prettier --write . && oxlint bench examples packages --ignore-pattern **/dist/** --fix",
-    "lint": "prettier --check . && oxlint bench examples packages --ignore-pattern **/dist/**",
+    "format": "vp fmt && vp lint --fix",
+    "lint": "vp fmt --check && vp lint",
     "test": "npm run test -w http-message-sig -- --run && npm run test -w jsonwebkey-thumbprint -- --run && npm run test -w web-bot-auth -- --run && npm run test -w verification-workers -- --run"
   },
   "license": "Apache-2.0",
   "version": "0.0.0",
   "devDependencies": {
-    "oxlint": "1.96.0",
-    "prettier": "3.10.1",
+    "@cloudflare/oxlint-config": "0.4.0",
     "rimraf": "6.1.4",
-    "tsdown": "0.23.7",
     "typescript": "7.0.2",
+    "vite-plus": "1.12.0",
     "vitest": "5.1.2"
   },
   "workspaces": [
     "examples/*",
     "packages/*"
   ],
-  "packageManager": "npm@11.3.0"
+  "packageManager": "npm@11.3.0",
+  "overrides": {
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.5000"
+  }
 }

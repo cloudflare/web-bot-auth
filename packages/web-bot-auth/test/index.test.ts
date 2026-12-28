@@ -1,6 +1,6 @@
 import { appendSignature, createSignature, component } from "http-message-sig";
 import type { RequestDescriptor, ResponseDescriptor } from "http-message-sig";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   generateNonce,
   listSignatures,
