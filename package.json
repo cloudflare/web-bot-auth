@@ -9,14 +9,14 @@
   "author": "Thibault Meunier",
   "private": true,
   "scripts": {
-    "bench": "npm run build && vp test bench --run --reporter=verbose",
-    "bench:trace": "npm run build && node bench/trace.mjs",
-    "build": "npm run build -w http-message-sig -w jsonwebkey-thumbprint -w web-bot-auth",
-    "check": "vp check",
-    "check:fix": "vp check --fix",
+    "bench": "vp run build && vp test bench --run --reporter=verbose",
+    "bench:trace": "vp run build && node bench/trace.mjs",
+    "build": "vp run --cache --filter \"./packages/*\" --filter \"!web-bot-auth\" build && vp run --cache --filter web-bot-auth build",
+    "check": "vp run build && vp check",
+    "check:fix": "vp run build && vp check --fix",
     "format": "npm run check:fix",
     "lint": "npm run check",
-    "test": "npm run test -w http-message-sig -- --run && npm run test -w jsonwebkey-thumbprint -- --run && npm run test -w web-bot-auth -- --run && npm run test -w verification-workers -- --run"
+    "test": "vp run build && vp run --filter \"./packages/*\" --filter verification-workers test --run"
   },
   "license": "Apache-2.0",
   "version": "0.0.0",
