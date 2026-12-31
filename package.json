@@ -12,8 +12,10 @@
     "bench": "npm run build && vp test bench --run --reporter=verbose",
     "bench:trace": "npm run build && node bench/trace.mjs",
     "build": "npm run build -w http-message-sig -w jsonwebkey-thumbprint -w web-bot-auth",
-    "format": "vp fmt && vp lint --fix",
-    "lint": "vp fmt --check && vp lint",
+    "check": "vp check",
+    "check:fix": "vp check --fix",
+    "format": "npm run check:fix",
+    "lint": "npm run check",
     "test": "npm run test -w http-message-sig -- --run && npm run test -w jsonwebkey-thumbprint -- --run && npm run test -w web-bot-auth -- --run && npm run test -w verification-workers -- --run"
   },
   "license": "Apache-2.0",

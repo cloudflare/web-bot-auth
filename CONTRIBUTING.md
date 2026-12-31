@@ -55,8 +55,8 @@ Lint is type-aware and reads the built packages, so build first:
 
 ```bash
 npm run build
-npm run lint
-npm run format # fixes formatting and lint
+npm run check # formatting and lint
+npm run check:fix
 ```
 
 ### Style

@@ -24,6 +24,10 @@ export default defineConfig({
   lint: {
     extends: [cloudflare],
     env: cloudflare.env,
+    jsPlugins: [
+      ...(cloudflare.jsPlugins ?? []),
+      { name: "vite-plus", specifier: "vite-plus/oxlint-plugin" },
+    ],
     ignorePatterns: [...cloudflare.ignorePatterns, "**/dist/**"],
     options: {
       typeAware: true,
@@ -33,6 +37,8 @@ export default defineConfig({
     // The preset turns this category off. It was on before, as Oxlint's default.
     categories: { correctness: "error" },
     rules: {
+      "vite-plus/prefer-vite-plus-imports": "error",
+
       // As before the preset, which ignores unused arguments.
       "eslint/no-unused-vars": [
         "error",
