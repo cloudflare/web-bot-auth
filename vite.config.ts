@@ -77,7 +77,7 @@ export default defineConfig({
     },
     overrides: [
       {
-        // The preset leaves these to the TypeScript compiler, but CI has no typecheck.
+        // The preset leaves these to the TypeScript compiler. They ran here before, so they stay on.
         files: ["**/*.{ts,tsx,mts,cts}"],
         rules: {
           "eslint/constructor-super": "error",
