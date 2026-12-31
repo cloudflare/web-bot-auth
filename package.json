@@ -32,7 +32,7 @@
     "examples/*",
     "packages/*"
   ],
-  "packageManager": "npm@11.3.0",
+  "packageManager": "npm@11.21.3",
   "overrides": {
     "vite": "npm:@voidzero-dev/vite-plus-core@8.4.5000"
   }

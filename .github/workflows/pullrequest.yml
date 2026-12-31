@@ -18,15 +18,16 @@ jobs:
         with:
           fetch-depth: 1
 
-      - uses: actions/setup-node@v7
+      - uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: ${{ matrix.node }}
-          cache: "npm"
+          run-install: false
+          cache: true
 
-      - run: npm ci
-      - run: npm run build
-      - run: npm run check
-      - run: npm run test
+      - run: vp install --frozen-lockfile
+      - run: vp run build
+      - run: vp run check
+      - run: vp run test
 
   test-go:
     name: Test Go examples
