@@ -31,8 +31,7 @@ export default defineConfig({
     ignorePatterns: [...cloudflare.ignorePatterns, "**/dist/**"],
     options: {
       typeAware: true,
-      // The packages and examples have type errors that predate this config, and CI has no typecheck.
-      typeCheck: false,
+      typeCheck: true,
     },
     // The preset turns this category off. It was on before, as Oxlint's default.
     categories: { correctness: "error" },

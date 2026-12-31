@@ -59,6 +59,7 @@ export const jwkThumbprint = async (
   encode: (s: ArrayBuffer) => string
 ): Promise<string> => {
   const precomputed = jwkThumbprintPreCompute(jwk);
-  const hashValue = await hash(precomputed);
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- WebCrypto types exclude shared memory.
+  const hashValue = await hash(precomputed as BufferSource);
   return encode(hashValue);
 };

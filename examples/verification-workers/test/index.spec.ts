@@ -45,7 +45,9 @@ const validatorHeaders = {
 	Origin: sampleURL,
 };
 
-function validatorRequest(body: Record<string, string>): Request {
+function validatorRequest(
+	body: Record<string, string>
+): InstanceType<typeof IncomingRequest> {
 	const formData = new FormData();
 	for (const [name, value] of Object.entries(body)) {
 		formData.append(name, value);
