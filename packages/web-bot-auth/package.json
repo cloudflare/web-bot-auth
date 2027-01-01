@@ -35,7 +35,7 @@
     "build": "vp pack src/index.ts src/crypto.ts --format esm,cjs --target es2021",
     "generate-test-vectors": "vp run -w build && node scripts/test-vectors.ts test/test_data",
     "prepublishOnly": "npm run build",
-    "test": "vp test",
+    "test": "vitest",
     "watch": "npm run build -- --watch src"
   },
   "repository": {

@@ -25,7 +25,7 @@
     "bench": "vp test bench --reporter=verbose",
     "build": "vp pack src/index.ts --format esm,cjs --target es2021",
     "prepublishOnly": "npm run build",
-    "test": "vp test",
+    "test": "vitest",
     "watch": "npm run build -- --watch src"
   },
   "repository": {
