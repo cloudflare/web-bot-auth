@@ -23,7 +23,7 @@
     }
   },
   "scripts": {
-    "build": "tsdown src/index.ts --format esm,cjs --target es2021",
+    "build": "vp pack src/index.ts --format esm,cjs --target es2021",
     "prepublishOnly": "npm run build",
     "test": "vitest",
     "watch": "npm run build -- --watch src"

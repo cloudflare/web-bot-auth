@@ -9,26 +9,31 @@
   "author": "Thibault Meunier",
   "private": true,
   "scripts": {
-    "bench": "npm run build && vitest bench --run --reporter=verbose",
-    "bench:trace": "npm run build && node bench/trace.mjs",
-    "build": "npm run build -w http-message-sig -w jsonwebkey-thumbprint -w web-bot-auth",
-    "format": "prettier --write . && oxlint bench examples packages --ignore-pattern **/dist/** --fix",
-    "lint": "prettier --check . && oxlint bench examples packages --ignore-pattern **/dist/**",
-    "test": "npm run test -w http-message-sig -- --run && npm run test -w jsonwebkey-thumbprint -- --run && npm run test -w web-bot-auth -- --run && npm run test -w verification-workers -- --run"
+    "bench": "vp run build && vp test bench --run --reporter=verbose",
+    "bench:trace": "vp run build && node bench/trace.mjs",
+    "build": "vp run --cache --filter \"./packages/*\" --filter \"!web-bot-auth\" build && vp run --cache --filter web-bot-auth build",
+    "check": "vp run build && vp check",
+    "check:fix": "vp run build && vp check --fix",
+    "format": "npm run check:fix",
+    "lint": "npm run check",
+    "test": "vp run build && vp run --filter \"./packages/*\" --filter verification-workers test --run"
   },
   "license": "Apache-2.0",
   "version": "0.0.0",
   "devDependencies": {
-    "oxlint": "1.96.0",
-    "prettier": "3.10.1",
+    "@cloudflare/oxlint-config": "0.4.0",
+    "@types/node": "26.6.11",
     "rimraf": "6.1.4",
-    "tsdown": "0.23.7",
     "typescript": "7.0.2",
+    "vite-plus": "1.12.0",
     "vitest": "5.1.2"
   },
   "workspaces": [
     "examples/*",
     "packages/*"
   ],
-  "packageManager": "npm@11.3.0"
+  "packageManager": "npm@11.21.3",
+  "overrides": {
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.5000"
+  }
 }

@@ -32,8 +32,8 @@
     }
   },
   "scripts": {
-    "build": "tsdown src/index.ts src/crypto.ts --format esm,cjs --target es2021",
-    "generate-test-vectors": "npm run build -w http-message-sig -w jsonwebkey-thumbprint && npm run build && node scripts/test-vectors.ts test/test_data",
+    "build": "vp pack src/index.ts src/crypto.ts --format esm,cjs --target es2021",
+    "generate-test-vectors": "vp run -w build && node scripts/test-vectors.ts test/test_data",
     "prepublishOnly": "npm run build",
     "test": "vitest",
     "watch": "npm run build -- --watch src"

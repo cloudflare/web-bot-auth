@@ -50,6 +50,15 @@ cargo +stable fmt --workspace -- --check
 cargo +stable clippy --workspace --all-features --all-targets -- -D warnings
 ```
 
+TypeScript code uses [Vite+](https://viteplus.dev), configured in [`vite.config.ts`](./vite.config.ts).
+The checks and tests build the packages first, and reuse the last build when nothing changed:
+
+```bash
+npm run check # formatting, lint and types
+npm test
+npm run check:fix
+```
+
 ### Style
 
 Additionally, we settled on a three-block use declaration format.

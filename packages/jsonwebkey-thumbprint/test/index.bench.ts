@@ -1,4 +1,4 @@
-import { test } from "vitest";
+import { test } from "vite-plus/test";
 import * as thumbprint from "../src";
 
 // Bind exports locally so module runner getters do not skew the results.
@@ -45,10 +45,7 @@ const randomKeys = async (num: number, alg: string) => {
       default:
         throw new Error("Unsupported key type");
     }
-    const jwk = (await crypto.subtle.exportKey(
-      "jwk",
-      keypair.publicKey
-    )) as JsonWebKey;
+    const jwk = await crypto.subtle.exportKey("jwk", keypair.publicKey);
     values.push(jwk);
   }
   return values;

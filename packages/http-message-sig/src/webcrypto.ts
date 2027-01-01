@@ -43,7 +43,10 @@ export function createWebCryptoSigner(key: CryptoKey): Signer {
   return Object.freeze({
     algorithm,
     async sign(data: Uint8Array): Promise<Uint8Array> {
-      return new Uint8Array(await crypto.subtle.sign(parameters, key, data));
+      return new Uint8Array(
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- WebCrypto types exclude shared memory.
+        await crypto.subtle.sign(parameters, key, data as BufferSource)
+      );
     },
   });
 }
@@ -60,7 +63,14 @@ export function createWebCryptoVerifier(key: CryptoKey): Verifier {
   return Object.freeze({
     algorithm,
     verify(data: Uint8Array, signature: Uint8Array): Promise<boolean> {
-      return crypto.subtle.verify(parameters, key, signature, data);
+      return crypto.subtle.verify(
+        parameters,
+        key,
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- WebCrypto types exclude shared memory.
+        signature as BufferSource,
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- as above.
+        data as BufferSource
+      );
     },
   });
 }

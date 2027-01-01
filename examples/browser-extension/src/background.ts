@@ -1,6 +1,6 @@
 import { jwkToKeyID, signSync, type WebBotSignerSync } from "web-bot-auth";
 import _sodium from "libsodium-wrappers";
-import jwk from "../../rfc9421-keys/ed25519.json" assert { type: "json" };
+import jwk from "../../rfc9421-keys/ed25519.json" with { type: "json" };
 
 function base64Url(buffer: ArrayBuffer): string {
   return btoa(String.fromCharCode(...new Uint8Array(buffer)))

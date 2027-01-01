@@ -19,7 +19,7 @@ import {
 	waitOnExecutionContext,
 	SELF,
 } from "cloudflare:test";
-import { afterEach, describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vite-plus/test";
 import { appendSignature } from "http-message-sig";
 import { sign } from "web-bot-auth";
 import { signerFromJWK, verifierFromJWK } from "web-bot-auth/crypto";
@@ -45,7 +45,9 @@ const validatorHeaders = {
 	Origin: sampleURL,
 };
 
-function validatorRequest(body: Record<string, string>): Request {
+function validatorRequest(
+	body: Record<string, string>
+): InstanceType<typeof IncomingRequest> {
 	const formData = new FormData();
 	for (const [name, value] of Object.entries(body)) {
 		formData.append(name, value);
